@@ -246,6 +246,71 @@ class LiveAppTests(unittest.TestCase):
         self.assertEqual(m.call(m.res_addr('hb_reloc_load_file_verified'), args), 0)
         self.assertEqual(len(m.flushes), flushes)
 
+    def test_one_shot_autolaunch_launches_and_deletes_trigger_after_usb_refresh(self):
+        m = self.boot()
+        m.files.update(app_files('hb.second', 0x10000002))
+        m.files['/Apps/.autolaunch'] = b'hb.second\n'
+        launched = []
+        def on_launch(uc):
+            launch_ptr = uc.reg_read(UC_ARM_REG_R0 + 1)
+            launched.append(m.string(launch_ptr + 24))  # offsetof(hb_app_launch_t, sbid)
+            self.assertNotIn('/Apps/.autolaunch', m.files)
+            m.ret(0)
+        m.extra_handlers[m.res_addr('hb_app_launch') & ~1] = on_launch
+        self.home_notice(m)
+        self.fire_refresh(m)
+        self.assertEqual(launched, ['hb.second'])
+        self.assertNotIn('/Apps/.autolaunch', m.files)
+        # Second refresh must not re-launch (strictly one-shot)
+        self.home_notice(m)
+        self.fire_refresh(m)
+        self.assertEqual(launched, ['hb.second'])
+
+    def test_preboot_ios_runs_before_home_and_respects_button_bypass(self):
+        # 1) Armed /iOS/.autoboot with no button held: invokes hb.ios with HB_PREBOOT_MAGIC
+        m = ChainMachine(real_resident=True)
+        m.auto_register = True
+        m.files['/Library/AllApps.pack'] = pack([])
+        m.files.update(app_files('hb.ios', 0x10000010))
+        m.files['/iOS/.autoboot'] = b'iOS 6.img\n'
+        m.extra_handlers[m.res_addr('hb_button_pressed') & ~1] = lambda uc: m.ret(0)
+        m.extra_handlers[m.res_addr('hb_devcolor_get') & ~1] = lambda uc: m.ret(2)
+        seen_preboot = []
+        orig_load = m.res_addr('hb_reloc_load_file_verified') & ~1
+        # Intercept entry execution via mock_resident (EXE is bx lr) and inspect s_shared.preboot
+        # right before entry by hooking hb_trace_log("PREBOOT ")
+        def on_trace(uc):
+            tag = m.string(uc.reg_read(UC_ARM_REG_R0))
+            if tag == 'PREBOOT ':
+                sh = m.res_addr('s_shared')
+                # Find HB_PREBOOT_MAGIC (0x4f545541) inside s_shared
+                blob = bytes(m.uc.mem_read(sh, 256))
+                seen_preboot.append((struct.pack('<I', 0x4f545541) in blob, uc.reg_read(UC_ARM_REG_R0 + 2)))
+            m.ret(0)
+        m.extra_handlers[m.res_addr('hb_trace_log') & ~1] = on_trace
+        m.arm(); m.dispatch()
+        self.assertEqual(seen_preboot, [(True, 2)])
+        # After fallback return, Home still registers normally with no leaked app arena
+        self.assertEqual([identity(b) for b in bundles(m.registered_catalog)], ['hb.ios'])
+
+        # 2) Button held bypasses pre-desktop Auto-Boot completely
+        m2 = ChainMachine(real_resident=True)
+        m2.auto_register = True
+        m2.files['/Library/AllApps.pack'] = pack([])
+        m2.files.update(app_files('hb.ios', 0x10000010))
+        m2.files['/iOS/.autoboot'] = b'iOS 6.img\n'
+        m2.extra_handlers[m2.res_addr('hb_button_pressed') & ~1] = lambda uc: m2.ret(1)
+        seen_skip = []
+        def on_trace2(uc):
+            tag = m2.string(uc.reg_read(UC_ARM_REG_R0))
+            if tag in ('PREBOOT ', 'PREBSKP '):
+                seen_skip.append(tag)
+            m2.ret(0)
+        m2.extra_handlers[m2.res_addr('hb_trace_log') & ~1] = on_trace2
+        m2.arm(); m2.dispatch()
+        self.assertEqual(seen_skip, ['PREBSKP '])
+        self.assertEqual([identity(b) for b in bundles(m2.registered_catalog)], ['hb.ios'])
+
 
 class RegistrarTests(unittest.TestCase):
     def test_refresh_reuses_icon_extension_and_label_objects(self):

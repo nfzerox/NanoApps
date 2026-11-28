@@ -1401,6 +1401,101 @@ static void hb_schedule_app_refresh(void *self)
     ((timer1_t)(A_TIMER_START | 1u))(s_refresh_timer);
 }
 
+/* Cohesive Pre-Desktop Auto-Boot for iOS (/iOS/.autoboot):
+ * Runs on initial boot BEFORE hb_app_register_pack() / Home desktop render so
+ * RetailOS's exact device-color Apple boot logo stays frozen on screen with
+ * zero Home Screen flash. Holding Home or Vol+ at startup skips Auto-Boot
+ * cleanly into RetailOS. If the configured image is missing or fails to boot,
+ * the iOS app returns cleanly, we free its arena, and RetailOS finishes booting. */
+static void hb_try_preboot_ios(const void *pack, const hb_app_files_t *files, int dc_idx)
+{
+    if (!pack || !files || !s_fb || !hb_fs_exists("/iOS/.autoboot"))
+        return;
+    if (hb_button_pressed(HB_BTN_VOL_UP) || hb_button_pressed(HB_BTN_VOL_DOWN) ||
+        hb_button_pressed(HB_BTN_HOME)) {
+        /* Optional Boot Setting (b=1 in /iOS/settings.cfg): bypassing Auto-Boot once
+         * disables Auto-Boot by removing /iOS/.autoboot. */
+        if (hb_fs_exists("/iOS/settings.cfg")) {
+            char cfg[64];
+            uint32_t cn = hb_fs_read("/iOS/settings.cfg", cfg, sizeof(cfg) - 1u);
+            cfg[cn] = '\0';
+            for (uint32_t ci = 0; ci + 2u < cn; ci++) {
+                if (cfg[ci] == 'b' && cfg[ci + 1u] == '=' && cfg[ci + 2u] != '0') {
+                    (void)hb_fs_remove("/iOS/.autoboot");
+                    break;
+                }
+            }
+        }
+        hb_trace_log("PREBSKP ", 1u, 0u);
+        return;
+    }
+    const hb_app_pack_t *h = (const hb_app_pack_t *)pack;
+    const uint32_t *off = (const uint32_t *)((const uint8_t *)pack + 12u);
+    for (uint32_t i = 0; i < h->count; i++) {
+        const hb_app_bundle_t *b = (const hb_app_bundle_t *)((const uint8_t *)pack + off[i]);
+        const char *a = (const char *)b + b->sbid_off;
+        const char *want = "hb.ios";
+        while (*a && *a == *want) { a++; want++; }
+        if (*a == 0 && *want == 0 && files[i].standalone && files[i].folder[0]) {
+            char path[96];
+            int p = 0, j;
+            const char *pre = "/Apps/", *suf = "/app.hbapp";
+            for (j = 0; pre[j]; j++) path[p++] = pre[j];
+            for (j = 0; files[i].folder[j] && p < 80; j++) path[p++] = files[i].folder[j];
+            for (j = 0; suf[j]; j++) path[p++] = suf[j];
+            path[p] = 0;
+            void *arena = 0;
+            uint32_t code_len = 0;
+            void *entry = hb_reloc_load_file_verified(
+                path, &arena, &code_len, files[i].executable_hash);
+            if (!entry || !arena) {
+                hb_trace_log("PREBERR ", 1u, i);
+                return;
+            }
+            int devcolor = (dc_idx >= 0 && dc_idx < hb_devcolor_count())
+                         ? dc_idx : hb_devcolor_get();
+            s_shared.preboot.devcolor  = devcolor;
+            s_shared.preboot.keep_logo = 1u;
+            s_shared.preboot.reserved  = 0u;
+            s_shared.preboot.magic     = HB_PREBOOT_MAGIC;
+            hb_trace_log("PREBOOT ", (uint32_t)(uintptr_t)entry, (uint32_t)devcolor);
+            ((hb_surface_entry_t)entry)(0, s_fb, FB_W, FB_H, &s_shared);
+            /* Returned (missing image or fallback) -> clean up and boot RetailOS */
+            s_shared.preboot.magic = 0u;
+            hb_os_free(arena);
+            hb_icache_sweep();
+            return;
+        }
+    }
+}
+
+/* Optional one-shot auto-launch (/Apps/.autolaunch containing an SBID such as
+ * "hb.ios" or "hb.calculator"). Always deleted BEFORE launching so a
+ * crash or reboot can never enter a launch loop. Runs on the Home UI thread
+ * right after USB-return refresh completes. */
+static void hb_try_autolaunch(void *self)
+{
+    if (s_cur_app_id != 0 || !hb_fs_exists("/Apps/.autolaunch"))
+        return;
+    char sbid[32];
+    uint32_t n = hb_fs_read("/Apps/.autolaunch", sbid, sizeof(sbid) - 1u);
+    (void)hb_fs_remove("/Apps/.autolaunch");
+    while (n > 0u && (sbid[n - 1u] == '\n' || sbid[n - 1u] == '\r' || sbid[n - 1u] == ' '))
+        n--;
+    sbid[n] = '\0';
+    if (n == 0u)
+        return;
+    for (int k = 0; k < g_launch_count; k++) {
+        const char *a = g_launch[k].sbid, *p = sbid;
+        while (*a && *a == *p) { a++; p++; }
+        if (*a == 0 && *p == 0) {
+            hb_trace_log("AUTOLN  ", (uint32_t)k, g_launch[k].app_id);
+            hb_app_launch(self, &g_launch[k]);
+            return;
+        }
+    }
+}
+
 __attribute__((section(".text.hook"), used, noinline))
 static int hb_home_message_hook(void *self, void *msg)
 {
@@ -1408,7 +1503,8 @@ static int hb_home_message_hook(void *self, void *msg)
         *(void **)((char *)msg + 8u) == (void *)s_refresh_timer) {
         if (s_refresh_pending) {
             s_refresh_pending = 0;
-            hb_refresh_apps(1);
+            if (hb_refresh_apps(1))
+                hb_try_autolaunch(self);
         }
         return 1;
     }
@@ -1557,14 +1653,18 @@ static int action_hook(void *self, const char *name, void *msg)
          * call. No shared catalog rewrite is needed to install a prebuilt app. */
         const void *pack = hb_app_catalog_load(APP_DISK_PATH, s_resident_version, s_files, hb_trace_log);
         s_live_pack = (void *)pack;
-        if (pack)
+        if (pack) {
             s_live_sum = hb_catalog_sum(pack, s_files, ((const hb_app_pack_t *)pack)->count);
-        if (pack)
+            /* Pre-desktop cohesive Auto-Boot: if /iOS/.autoboot is armed (and Home/Vol+
+             * not held), pivot straight into iOS BEFORE registering Home items so
+             * RetailOS's exact device-color Apple boot logo stays untouched on screen. */
+            hb_try_preboot_ios(pack, s_files, dc_idx);
             g_launch_count = hb_app_register_pack(pack,
                                 hb_os_alloc,    /* nothrow; every callee NULL-checks */
                                 (void (*)(const char *, uint32_t, uint32_t))&hb_trace_log,
                                 g_launch, HB_MAX_APPS,
                                 SILVERDB_OBJ, SILVERDB_NODE, reg, s_files);
+        }
         hb_trace_log("APPSREG ", (uint32_t)g_launch_count, (uint32_t)reg);
         hb_boot_report(BOOT_REPORT_REGISTER_OFFSET, 1);
         hb_boot_report(BOOT_REPORT_APP_COUNT_OFFSET,
@@ -1585,6 +1685,8 @@ static int action_hook(void *self, const char *name, void *msg)
             hb_trace_log("DEVCOLOR", (uint32_t)dc_idx,
                          (uint32_t)hb_devcolor_get());
         s_refreshing = 0;
+        if (hb_fs_exists("/Apps/.autolaunch"))
+            hb_schedule_app_refresh(self);
     } else if (name) {
         const char *p = name, *want = "HandleGotoMainScreen";
         while (*want && *want == *p) { want++; p++; }
