@@ -1051,6 +1051,10 @@ def _install_disk(tr, src, data, data_force):
                 if source.is_file() and (data_force or not target.exists()):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, target)
+        autolaunch_sbid = getattr(tr, "autolaunch_sbid", None)
+        if autolaunch_sbid:
+            (mount / "Apps" / ".autolaunch").write_text(f"{autolaunch_sbid}\n", encoding="ascii")
+            print(f"Auto-launch armed (one-shot): {autolaunch_sbid}")
         subprocess.run(["sync"], check=True)
         print(f"Catalog: {count} apps. Backup: {backup}")
         return
@@ -1122,8 +1126,17 @@ def cmd_install(args, tr):
         data = bool(getattr(args, "demo_data", False))
         data_force = bool(getattr(args, "demo_data_force", False))
         resident_only = bool(getattr(args, "resident_only", False))
+        launch = bool(getattr(args, "launch", False))
         names = [t for t, _ in app_targets]
+        if launch:
+            if len(names) != 1:
+                raise SystemExit("--launch requires exactly one app target (e.g. ./start install calculator --launch)")
+            tr.autolaunch_sbid = f"hb.{Path(app_targets[0][1]).name}"
+        else:
+            tr.autolaunch_sbid = None
         note = " +demo-data(force)" if data_force else (" +demo-data" if data else "")
+        if launch:
+            note += " +launch"
         print(f"==> install ({tr.desc}){note} {' '.join(names) or '[all apps]'}")
         _deploy_apps(tr, names, data, data_force, resident_only, untethered)
 
@@ -1612,6 +1625,8 @@ def main():
                         help="copy data/ -> /Data, OVERWRITING folders already on device")
         sp.add_argument("--resident-only", action="store_true",
                         help="update only the inactive resident slot; preserve the app catalog")
+        sp.add_argument("--launch", "--relaunch", dest="launch", action="store_true",
+                        help="opt-in one-shot auto-launch after ejecting to Home (single app target)")
         sp.add_argument("--loader-bundle", type=Path, help="matching output from start firmware build")
         sp.add_argument("--untethered", action="store_true", default=True, help=argparse.SUPPRESS)
     for name in ("deps", "bootstrap"):          # bootstrap == alias

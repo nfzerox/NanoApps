@@ -32,6 +32,17 @@ typedef struct {
     volatile int32_t finger[8][4];        /* id, status, x, y                    */
 } hb_touch_snap_t;
 
+/* Pre-desktop cohesive Auto-Boot handoff (used by silver_resident -> iOS app
+ * when /iOS/.autoboot is armed and no bypass key is held). Appended with its
+ * own magic so HB_SHARED_VERSION stays 2 and existing apps remain ABI-compatible. */
+#define HB_PREBOOT_MAGIC     0x4f545541u   /* 'AUTO' */
+typedef struct {
+    volatile uint32_t magic;               /* HB_PREBOOT_MAGIC when active       */
+    volatile int32_t  devcolor;            /* device color index (0..11)         */
+    volatile uint32_t keep_logo;           /* 1 = preserve RetailOS boot logo    */
+    volatile uint32_t reserved;
+} hb_preboot_t;
+
 typedef struct hb_shared {
     uint32_t magic;                       /* HB_SHARED_MAGIC                     */
     uint32_t version;                     /* HB_SHARED_VERSION                   */
@@ -51,6 +62,8 @@ typedef struct hb_shared {
     int (*prepare_unload)(void);
     /* Appended (version unchanged): multi-finger snapshot, see hb_touch_snap_t. */
     hb_touch_snap_t touch_snap;
+    /* Appended (version unchanged): pre-desktop cohesive Auto-Boot handoff. */
+    hb_preboot_t preboot;
 } hb_shared_t;
 
 /* Set by the image's entry (resident: its own block; app: the entry argument). */

@@ -191,14 +191,21 @@ void *hb_app_catalog_load(const char *legacy_path, uint32_t resident_version,
             }
         }
     }
-    /* Enumerate before reading files: filesystem operations may yield. Select
-     * the first 64 names alphabetically, independent of FAT directory order. */
+    /* Enumerate before reading files: filesystem operations may yield. Place
+     * iOS.nanoapp first by default, then remaining folders alphabetically,
+     * independent of FAT directory order. */
     if (hb_fs_dir_open(&dir, APP_DIR, false)) {
         while (hb_fs_dir_next(&dir, name, sizeof name, &is_dir)) {
             uint32_t len = 0, at;
             while (name[len]) len++;
             if (!is_dir || !valid_folder(name, len)) continue;
-            for (at = 0; at < files && same(names[at], name) < 0; at++);
+            int name_is_ios = (!same(name, "iOS.nanoapp") || !same(name, "ios.nanoapp"));
+            for (at = 0; at < files; at++) {
+                int at_is_ios = (!same(names[at], "iOS.nanoapp") || !same(names[at], "ios.nanoapp"));
+                if (name_is_ios && !at_is_ios) break;
+                if (!name_is_ios && at_is_ios) continue;
+                if (same(names[at], name) >= 0) break;
+            }
             if (at == MAX_APPS) continue;
             if (files < MAX_APPS) files++;
             for (j = files - 1u; j > at; j--) copy(names[j], names[j - 1u], 64u);
