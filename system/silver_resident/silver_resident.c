@@ -385,11 +385,29 @@ typedef int (*dispatch_t)(void *self, const char *name, void *msg);
 #define DRAW_SLOT_OFF  0xbcu       /* draw-callback slot (found by overriding it and
                                      watching the view repaint); other slots unmapped */
 #define VTABLE_COPY_SIZE   0x800u        /* generous (over-copy is safe; under is not) */
-static uint32_t s_vtable_copy[VTABLE_COPY_SIZE / 4u] __attribute__((aligned(8)));
-#define VTABLE_COPY_ADDR   ((uint32_t)(uintptr_t)s_vtable_copy)   /* our patched vtable copy */
+/* A view's vtable pointer points past two ABI header words: offset-to-top and
+ * the class's RTTI pointer. The OS dynamic_casts views: with VoiceOver on, every
+ * view of a newly shown screen is cast to IViewEditProperty, which reads the RTTI
+ * slot. A copy without the header has a NULL RTTI there, so opening any app with
+ * VoiceOver on took a data abort (read of 0x4) and rebooted the iPod. Each copy
+ * keeps room for the header in front of the slots the view points at. */
+#define VTABLE_HDR_WORDS   2u
+static uint32_t s_vtable_copy[VTABLE_HDR_WORDS + VTABLE_COPY_SIZE / 4u] __attribute__((aligned(8)));
+#define VTABLE_COPY_ADDR   ((uint32_t)(uintptr_t)&s_vtable_copy[VTABLE_HDR_WORDS])   /* our patched vtable copy */
 /* The GL view's own vtable copy (see hb_install_gl_draw). */
-static uint32_t s_gl_vtable_copy[VTABLE_COPY_SIZE / 4u] __attribute__((aligned(8)));
-#define GL_VTABLE_COPY_ADDR ((uint32_t)(uintptr_t)s_gl_vtable_copy)  /* separate from the custom-draw view's copy */
+static uint32_t s_gl_vtable_copy[VTABLE_HDR_WORDS + VTABLE_COPY_SIZE / 4u] __attribute__((aligned(8)));
+#define GL_VTABLE_COPY_ADDR ((uint32_t)(uintptr_t)&s_gl_vtable_copy[VTABLE_HDR_WORDS])  /* separate from the custom-draw view's copy */
+
+/* Copy a class vtable, ABI header included, so the copy stays a valid vtable for
+ * dynamic_cast/typeid. `dst` and `src` point at the address point (slot 0). */
+static void hb_copy_vtable(uint32_t *dst, const uint32_t *src)
+{
+    unsigned i;
+    for (i = 1; i <= VTABLE_HDR_WORDS; i++)
+        dst[-(int)i] = src[-(int)i];
+    for (i = 0; i < VTABLE_COPY_SIZE / 4u; i++)
+        dst[i] = src[i];
+}
 
 /* The custom-draw view and the GL view are different classes and BOTH stay
  * alive (cached) on the shared canvas. A single set of saved "real" handlers
@@ -859,9 +877,7 @@ static void hb_install_custom_draw(void *view)
 {
     uint32_t *src = *(uint32_t **)view;               /* the view's current vtable */
     uint32_t *dst = (uint32_t *)VTABLE_COPY_ADDR;
-    unsigned i;
-    for (i = 0; i < VTABLE_COPY_SIZE / 4u; i++)
-        dst[i] = src[i];
+    hb_copy_vtable(dst, src);
     dst[DRAW_SLOT_OFF / 4u] = ((uint32_t)(uintptr_t)&draw_hook) | 1u;
     /* override message handler (vtable slot +0x40) so our heartbeat timer's timer-message
      * drives LVGL on the UI task. Capture the class's real message handler to forward
@@ -925,9 +941,7 @@ static void hb_install_gl_draw(void *view)
 {
     uint32_t *src = *(uint32_t **)view;
     uint32_t *dst = (uint32_t *)GL_VTABLE_COPY_ADDR;
-    unsigned i;
-    for (i = 0; i < VTABLE_COPY_SIZE / 4u; i++)
-        dst[i] = src[i];
+    hb_copy_vtable(dst, src);
     dst[DRAW_SLOT_OFF / 4u] = ((uint32_t)(uintptr_t)&gl_draw_hook) | 1u;
     s_orig_msg[HB_VIEW_GL] = (msg_fn_t)(uintptr_t)src[MSG_SLOT_OFF / 4u];
     dst[MSG_SLOT_OFF / 4u] = ((uint32_t)(uintptr_t)&hb_msg_hook) | 1u;
