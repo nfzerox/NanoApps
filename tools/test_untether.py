@@ -145,7 +145,8 @@ class ChainMachine:
 
         self.res_base = heap_base
         if real_resident:
-            res_fns = {"hb_fs_size": "size", "hb_fs_read": "read",
+            res_fns = {"hb_fs_exists": "exists", "hb_fs_remove": "remove",
+                       "hb_fs_size": "size", "hb_fs_read": "read",
                        "hb_fs_is_dir": "exists",
                        "hb_fs_size_at": "size", "hb_fs_read_at": "read",
                        "hb_fs_dir_open": "dir_open", "hb_fs_dir_next": "dir_next",
@@ -159,7 +160,8 @@ class ChainMachine:
                        "hb_silver_home_reload": "zero",
                        "hb_silver_rawmsg": "rawmsg_helper"}
             for sym, what in res_fns.items():
-                self.intercept(self.res_addr(sym), what)
+                if sym in self.res_syms:
+                    self.intercept(self.res_addr(sym), what)
             # The heap wrappers are tail calls. Intercept the firmware entries
             # too so Unicorn cannot continue through a translated wrapper block
             # after the entry hook changes PC.
@@ -229,7 +231,7 @@ class ChainMachine:
                 uc.mem_write(a[1], name.encode()[:a[2] - 1] + b'\0')
                 uc.mem_write(uc.reg_read(UC_ARM_REG_R3), bytes([int(is_dir)]))
             self.ret(int(entry is not None))
-        elif what in ("exists", "size", "read", "write"):
+        elif what in ("exists", "remove", "size", "read", "write"):
             path = self.string(a[0])
             self.calls.append((what, path))
             if what == "read" and path.startswith("/Apps/Executables/"):
@@ -237,6 +239,8 @@ class ChainMachine:
             data = self.files.get(path, b"")
             if what == "exists":
                 self.ret(int(path in self.files))
+            elif what == "remove":
+                self.ret(int(self.files.pop(path, None) is not None))
             elif what == "size":
                 self.ret(len(data))
             elif what == "read":

@@ -104,7 +104,7 @@ def folder_apps(root, strict=False):
     found = []
     if not root.exists():
         return found
-    for folder in sorted(root.iterdir()):
+    for folder in sorted(root.iterdir(), key=lambda p: (0 if p.name.casefold() == 'ios.nanoapp' else 1, p.name.casefold())):
         if not folder.is_dir() or not folder.name.lower().endswith('.nanoapp'):
             continue
         if folder.is_symlink():

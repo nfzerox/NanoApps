@@ -1,21 +1,20 @@
 # NanoApps
 
-**Run homebrew apps on iPod nano 7th generation.**
+**Run homebrew apps or iOS on iPod nano 7th generation.**
 [![NanoApps Overview](screenshots/NanoApps_Overview.png)](https://www.youtube.com/watch?v=18ioMXBhhTA)
 ▶️ **[Watch NanoApps in action on YouTube.](https://www.youtube.com/watch?v=18ioMXBhhTA)**
 
-NanoApps lets you [run a collection of](#included-apps), and [build your own](#build-and-install-nanoapps-yourself), homebrew apps on iPod nano 7th generation. Out of the box it includes essential utilities like Calculator, Countdown Days, Files, Paint, and Screenshots, productivity tools like Calendar, Notes, Reminders, and Books, and lightweight games like 2048, Tetris, Minesweeper, and Rhythm. NanoApps also adds compatibility with AirPods with H2 chip and iPhone Lightning Dock.
+NanoApps lets you [run a collection of](#included-apps) and [build your own](#build-and-install-nanoapps-yourself) homebrew apps, or [run iOS](https://github.com/nfzerox/iOSOniPodNano) on iPod nano 7th generation. Out of the box it includes essential utilities like Calculator, Countdown Days, Files, Paint, and Screenshots, productivity tools like Calendar, Notes, Reminders, and Books, and lightweight games like 2048, Tetris, Minesweeper, and Rhythm. NanoApps also adds compatibility with AirPods with H2 chip and iPhone Lightning Dock.
 
-Homebrew apps appear as colorful icons on the native nano Home Screen, render with the full LVGL widget toolkit, and launch with the familiar zoom animation, so they feel at home next to Music and Photos. Games and visualization apps can also use OpenGL ES for 3D rendering. Contributions are very welcome: see [Contributing to NanoApps](#contributing-to-nanoapps), join the [NanoApps Discord](https://discord.gg/Er3KJwaCMg), and share what you build on [r/ipod](https://www.reddit.com/r/ipod/).
-
-Includes community work from [nano7-untethered](https://github.com/olievans123/nano7-untethered), [andrew867’s NanoApps](https://github.com/andrew867/NanoApps), [NanoBtFix](https://github.com/Merquice/NanoBtFix), [nano7-a1717-dock](https://github.com/Raphmatt/nano7-a1717-dock), [nano7kit](https://github.com/Shimku/nano7kit), and [ipod_sun](https://github.com/ninjaprawn/ipod_sun).
+Homebrew apps appear as colorful icons on the native nano Home Screen, render with the full LVGL widget toolkit, and launch with the familiar zoom animation, so they feel at home next to Music and Photos. Games and visualization apps can also use OpenGL ES for 3D rendering. Contributions are very welcome: see [Contributing to NanoApps](#contributing-to-nanoapps), join the [iOS and NanoApps Discord](https://discord.gg/Er3KJwaCMg), and share what you build on [r/ipod](https://www.reddit.com/r/ipod/).
 
 ## Download and Install NanoApps
 
 1. Download [NanoApps-2012-Model.ipsw](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-2012-Model.ipsw) or [NanoApps-2015-Model.ipsw](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-2015-Model.ipsw) for your iPod nano.
 2. Connect the iPod and select it in Finder, iTunes, or Apple Devices. Hold Option on Mac or Shift on Windows while clicking Check for Update, then select the downloaded IPSW.
 3. Download [NanoApps-disk.zip](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-disk.zip). Unzip it, and copy all three folders ("Apps", "Data", and "Library") to the top level of the iPod's disk in Finder or File Explorer.
-4. Eject the iPod. Homebrew apps will appear automatically on the Home Screen.
+4. Eject the iPod. Homebrew apps will appear automatically on the nanoOS Home Screen.
+5. To install iOS, see [iOS on iPod nano](https://github.com/nfzerox/iOSOniPodNano).
 
 ![Home Screen with NanoApps across multiple iPod nano colors](screenshots/NanoApps_Home.png)
 
@@ -46,6 +45,7 @@ NanoApps ships with a broad collection of apps and games: productivity and refer
 
 ![Tools & Creativity apps on iPod nano](screenshots/NanoApps_Tools.png)
 
+- **[iOS](apps/ios/ios.c)**: run iOS on iPod nano.
 - **[Clock](apps/clock/clock.c)**: a modern digital clock face.
 - **[Paint](apps/paint/paint.c)**: fast finger painting with a thumbnail library of your drawings.
 - **[Remote](apps/remote/remote.c)**: a transport remote for the built-in Music player.
@@ -236,3 +236,5 @@ Good places to start:
 - Add Windows development and install support.
 
 [Pull requests](https://github.com/nfzerox/NanoApps/pulls) are welcome. Fork it, play with it, and discuss with fellow hackers on the [NanoApps Discord](https://discord.gg/Er3KJwaCMg). If you make something cool, post it, share it on [r/ipod](https://www.reddit.com/r/ipod/) and social media.
+
+Includes community work from [nano7-untethered](https://github.com/olievans123/nano7-untethered), [andrew867’s NanoApps](https://github.com/andrew867/NanoApps), [NanoBtFix](https://github.com/Merquice/NanoBtFix), [nano7-a1717-dock](https://github.com/Raphmatt/nano7-a1717-dock), [nano7kit](https://github.com/Shimku/nano7kit), and [ipod_sun](https://github.com/ninjaprawn/ipod_sun).
