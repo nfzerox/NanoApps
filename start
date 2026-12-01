@@ -1051,6 +1051,13 @@ def _install_disk(tr, src, data, data_force):
                 if source.is_file() and (data_force or not target.exists()):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, target)
+        # Ensure /iOS/README.txt exists by default so users know where to place xnu_ios.bin & .img files
+        from build_release import IOS_FOLDER_README
+        ios_dir = mount / "iOS"
+        ios_dir.mkdir(parents=True, exist_ok=True)
+        ios_readme = ios_dir / "README.txt"
+        if data_force or not ios_readme.exists():
+            ios_readme.write_text(IOS_FOLDER_README, encoding="utf-8")
         autolaunch_sbid = getattr(tr, "autolaunch_sbid", None)
         if autolaunch_sbid:
             (mount / "Apps" / ".autolaunch").write_text(f"{autolaunch_sbid}\n", encoding="ascii")

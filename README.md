@@ -12,9 +12,9 @@ Homebrew apps appear as colorful icons on the native nano Home Screen, render wi
 
 1. Download [NanoApps-2012-Model.ipsw](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-2012-Model.ipsw) or [NanoApps-2015-Model.ipsw](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-2015-Model.ipsw) for your iPod nano.
 2. Connect the iPod and select it in Finder, iTunes, or Apple Devices. Hold Option on Mac or Shift on Windows while clicking Check for Update, then select the downloaded IPSW.
-3. Download [NanoApps-disk.zip](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-disk.zip). Unzip it, and copy all three folders ("Apps", "Data", and "Library") to the top level of the iPod's disk in Finder or File Explorer.
+3. Download [NanoApps-disk.zip](https://github.com/nfzerox/NanoApps/releases/latest/download/NanoApps-disk.zip). Unzip it, and copy all four folders ("Apps", "Data", "iOS", and "Library") to the top level of the iPod's disk in Finder or File Explorer.
 4. Eject the iPod. Homebrew apps will appear automatically on the nanoOS Home Screen.
-5. To install iOS, see [iOS on iPod nano](https://github.com/nfzerox/iOSOniPodNano).
+5. To install iOS, see [iOS on iPod nano](https://github.com/nfzerox/iOSOniPodNano#installing-ios-on-ipod-nano).
 
 ![Home Screen with NanoApps across multiple iPod nano colors](screenshots/NanoApps_Home.png)
 

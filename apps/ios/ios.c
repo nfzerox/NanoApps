@@ -219,6 +219,7 @@ static const uint32_t k_cld_stub[11] = {
 
 /* Live handoff parameters read by takeover() (copied to private stack before MMU off) */
 static volatile uint32_t s_want_rw;
+static volatile uint32_t s_want_cpu_mhz;
 static volatile uint32_t s_want_native;
 static volatile uint32_t s_logo_mode;   /* LOGO_MODE_APPLE / VERBOSE / KEEP */
 static volatile uint32_t s_light_bezel; /* 1 for white-front nano (iOS 7-10 light boot logo) */
@@ -1342,8 +1343,9 @@ static int l2v_init(struct l2v_ctx *c)
         c->row_addr_bytes  = 4u;
         c->full_addr_bytes = 8u;
     } else {
-        c->row_addr_bytes  = ((c->page_bits + c->block_bits + c->die_bits) >= 24u) ? 4u : 3u;
-        c->full_addr_bytes = 4u + c->row_addr_bytes;
+        /* PPN 1.0 full address is always 7 bytes; row address includes 2 mode bits */
+        c->row_addr_bytes  = ((c->page_bits + c->block_bits + c->die_bits + 2u) > 24u) ? 4u : 3u;
+        c->full_addr_bytes = 7u;
     }
 
     uint32_t bm_ptr   = *(const uint32_t *)(uintptr_t)RETAIL_VFL_BM_PTR;
@@ -2177,9 +2179,11 @@ static int build_live_manifest(const struct l2v_ctx *c, const char *subdir,
             rep_lba >= 0x00040000u && rep_lba <= 0x04000000u &&
             write_seq > 0u &&
             sb_ptr >= 0x08000000u && sb_ptr < 0x0c000000u) {
-            uint32_t stream_sbs[3];
-            for (unsigned si = 0; si < 3u; si++)
-                stream_sbs[si] = *(const uint32_t *)(uintptr_t)(RETAIL_STREAM_BASE + si * 0x40u + 0x18u);
+            uint32_t stream_sbs[6];
+            for (unsigned si = 0; si < 3u; si++) {
+                stream_sbs[si * 2u]      = *(const uint32_t *)(uintptr_t)(RETAIL_STREAM_BASE + si * 0x40u + 0x14u);
+                stream_sbs[si * 2u + 1u] = *(const uint32_t *)(uintptr_t)(RETAIL_STREAM_BASE + si * 0x40u + 0x18u);
+            }
 
             struct { uint16_t sb; uint16_t erases; uint8_t needs_erase; } cands[256];
             uint32_t ncands = 0u;
@@ -2189,13 +2193,16 @@ static int build_live_manifest(const struct l2v_ctx *c, const char *subdir,
                 uint8_t stype = e[0];
                 uint16_t live_cnt = rd_le16(e + 2u);
                 uint16_t erases   = rd_le16(e + 4u);
+                int in_stream = 0;
+                for (unsigned si = 0; si < 6u; si++) {
+                    if (sb == stream_sbs[si]) { in_stream = 1; break; }
+                }
                 if ((stype == 1u || stype == 2u || stype == 9u) &&
-                    live_cnt == 0u &&
-                    sb != stream_sbs[0] && sb != stream_sbs[1] && sb != stream_sbs[2] &&
+                    live_cnt == 0u && !in_stream &&
                     bm_is_all_good(c->bitmap, sb, c->bm_stride, c->num_banks)) {
                     cands[ncands].sb = sb;
                     cands[ncands].erases = erases;
-                    cands[ncands].needs_erase = (stype == 1u) ? 0u : 1u;
+                    cands[ncands].needs_erase = 1u; /* Always erase before first write */
                     ncands++;
                 }
             }
@@ -2298,7 +2305,8 @@ static int build_live_manifest(const struct l2v_ctx *c, const char *subdir,
 
 static void patch_xbot_bundle(uint8_t *buf, uint32_t bsize, uint32_t os_ver,
                               uint32_t want_rw, uint32_t want_native,
-                              uint32_t logo_mode, uint32_t light_bezel)
+                              uint32_t logo_mode, uint32_t light_bezel,
+                              uint32_t cpu_mhz)
 {
     struct xbot_hdr *xh = (struct xbot_hdr *)(void *)(buf + 0x400u);
     struct xbot_region *regs = (struct xbot_region *)(void *)(buf + 0x400u + sizeof(*xh));
@@ -2330,6 +2338,10 @@ static void patch_xbot_bundle(uint8_t *buf, uint32_t bsize, uint32_t os_ver,
             if (need_565)
                 append_str(cmd, &k, 255, " n31_primary_565=1");
             append_str(cmd, &k, 255, want_rw ? " n31_nand_rw=1" : " n31_nand_rw=0");
+            if (cpu_mhz == 532u)
+                append_str(cmd, &k, 255, " n31_cpu_mhz=532");
+            else if (cpu_mhz == 684u)
+                append_str(cmd, &k, 255, " n31_cpu_mhz=684");
             if (logo_mode == LOGO_MODE_VERBOSE) {
                 append_str(cmd, &k, 255, " n31_verbose=1");
             } else if (logo_mode == LOGO_MODE_KEEP) {
@@ -2418,6 +2430,7 @@ static uint32_t cl_svc7_call(uint32_t magic)
 struct takeover_args {
     uint32_t want_rw;
     uint32_t want_native;
+    uint32_t want_cpu_mhz;
     uint32_t logo_mode;
     uint32_t light_bezel;
     int32_t  devcolor;
@@ -2430,9 +2443,15 @@ struct takeover_args {
 __attribute__((noinline, noreturn))
 static void takeover_stage2(const struct takeover_args *ta)
 {
-    /* Mask all VIC IRQs and detach USB cleanly */
+    /* Mask all VIC IRQs, abort any active DMA1/DMA2 channels, and detach USB cleanly */
     *mmio32(PHYS_VIC0 + 0x14u) = 0xffffffffu;
     *mmio32(PHYS_VIC1 + 0x14u) = 0xffffffffu;
+    for (uint32_t ch = 0; ch < 8u; ch++) {
+        *mmio32(0x38200110u + ch * 0x20u) = 0u; /* DMA1 channel disable */
+        *mmio32(0x38700110u + ch * 0x20u) = 0u; /* DMA2 channel disable */
+    }
+    *mmio32(0x38200008u) = 0xffu; /* DMA1 IRQ ack */
+    *mmio32(0x38700008u) = 0xffu; /* DMA2 IRQ ack */
     *mmio32(PHYS_DWC2 + 0x804u) |= 2u; /* soft-disconnect USB device */
     __asm__ volatile("dsb sy" ::: "memory");
 
@@ -2619,7 +2638,8 @@ static void takeover_stage2(const struct takeover_args *ta)
     stage_mark(ta->logo_mode, 6u, 0xfacc15u, os_ver, ta->devcolor, ta->light_bezel);
 
     patch_xbot_bundle((uint8_t *)(uintptr_t)stage_pa, ksize, os_ver,
-                      ta->want_rw, ta->want_native, ta->logo_mode, ta->light_bezel);
+                      ta->want_rw, ta->want_native, ta->logo_mode, ta->light_bezel,
+                      ta->want_cpu_mhz);
 
     n31_uboot_preinit();
     nblog_puts("S7 JUMP ");
@@ -2643,6 +2663,7 @@ static void takeover_on_priv_stack(void)
     struct takeover_args ta;
     ta.want_rw         = s_want_rw;
     ta.want_native     = s_want_native;
+    ta.want_cpu_mhz    = s_want_cpu_mhz;
     ta.logo_mode       = s_logo_mode;
     ta.light_bezel     = s_light_bezel;
     ta.devcolor        = s_devcolor;
@@ -2709,10 +2730,11 @@ static uint32_t    s_free_sbs;
 static char        s_autoboot_img[48]; /* filename from /iOS/.autoboot, or "" */
 
 /* Persistent settings (/iOS/settings.cfg) */
-static uint8_t     s_pref_rw             = 1u;
+static uint8_t     s_pref_rw             = 1u; /* Default ON: persistent NAND writes */
 static uint8_t     s_pref_native         = 1u;
 static uint8_t     s_pref_verbose        = 0u; /* Default OFF: authentic Apple boot logo */
 static uint8_t     s_pref_bypass_disable = 0u; /* Default OFF: bypass skips Auto-Boot once */
+static uint16_t    s_pref_cpu_mhz        = 342u; /* Default stock 342 MHz; opt-in 532 / 684 */
 
 static int         s_boot_stage;
 static uint32_t    s_boot_logo_override;
@@ -2722,6 +2744,8 @@ static uint32_t    s_accent_rgb;
 static lv_obj_t *s_view_list;
 static lv_obj_t *s_view_detail;
 static lv_obj_t *s_view_settings;
+static lv_obj_t *s_view_autoboot;
+static lv_obj_t *s_view_oc;
 
 static lv_obj_t *s_det_title;
 static lv_obj_t *s_det_logo;
@@ -2733,8 +2757,12 @@ static lv_obj_t *s_det_sw_auto;
 static lv_obj_t *s_det_status;
 
 static lv_obj_t *s_set_auto_val;
+static lv_obj_t *s_set_oc_val;
 static lv_obj_t *s_set_sw_verbose;
 static lv_obj_t *s_set_sw_bypass;
+static lv_obj_t *s_set_sw_rw;
+static lv_obj_t *s_autoboot_scroll;
+static lv_obj_t *s_oc_scroll;
 
 static uint32_t count_live_free_sbs(void)
 {
@@ -2778,6 +2806,7 @@ static void load_settings(void)
     s_pref_native = 1u;
     s_pref_verbose = 0u;
     s_pref_bypass_disable = 0u;
+    s_pref_cpu_mhz = 342u;
     s_autoboot_img[0] = '\0';
 
     if (hb_fs_exists(SETTINGS_PATH)) {
@@ -2785,10 +2814,19 @@ static void load_settings(void)
         uint32_t n = hb_fs_read(SETTINGS_PATH, buf, sizeof(buf) - 1u);
         buf[n] = '\0';
         for (uint32_t i = 0; i + 2u < n; i++) {
+            if (buf[i] == 'r' && buf[i + 1u] == '=')
+                s_pref_rw = (buf[i + 2u] != '0') ? 1u : 0u;
             if (buf[i] == 'v' && buf[i + 1u] == '=')
                 s_pref_verbose = (buf[i + 2u] != '0') ? 1u : 0u;
             if (buf[i] == 'b' && buf[i + 1u] == '=')
                 s_pref_bypass_disable = (buf[i + 2u] != '0') ? 1u : 0u;
+            if (buf[i] == 'c' && buf[i + 1u] == '=') {
+                uint32_t v = 0u;
+                for (uint32_t j = i + 2u; j < n && buf[j] >= '0' && buf[j] <= '9'; j++)
+                    v = v * 10u + (uint32_t)(buf[j] - '0');
+                if (v == 342u || v == 532u || v == 684u)
+                    s_pref_cpu_mhz = (uint16_t)v;
+            }
         }
     }
     if (hb_fs_exists(AUTOBOOT_PATH)) {
@@ -2803,12 +2841,16 @@ static void save_settings(void)
 {
     if (!hb_fs_exists(IOS_DIR))
         (void)hb_fs_mkdir(IOS_DIR);
-    char buf[32];
+    char buf[64];
     int k = 0;
-    append_str(buf, &k, sizeof(buf), "v=");
+    append_str(buf, &k, sizeof(buf), "r=");
+    append_u32(buf, &k, sizeof(buf), s_pref_rw);
+    append_str(buf, &k, sizeof(buf), "\nv=");
     append_u32(buf, &k, sizeof(buf), s_pref_verbose);
     append_str(buf, &k, sizeof(buf), "\nb=");
     append_u32(buf, &k, sizeof(buf), s_pref_bypass_disable);
+    append_str(buf, &k, sizeof(buf), "\nc=");
+    append_u32(buf, &k, sizeof(buf), s_pref_cpu_mhz);
     append_str(buf, &k, sizeof(buf), "\n");
     (void)hb_fs_write(SETTINGS_PATH, buf, (uint32_t)k);
 }
@@ -2833,7 +2875,7 @@ static void set_autoboot_target(const char *img_filename)
 static void make_os_label(uint32_t ver, char *out, int cap)
 {
     int k = 0;
-    append_str(out, &k, cap, "iOS ");
+    append_str(out, &k, cap, (ver >= 1u && ver <= 3u) ? "iPhone OS " : "iOS ");
     if (ver == 435u) append_str(out, &k, cap, "4.3.5");
     else append_u32(out, &k, cap, ver);
 }
@@ -2963,6 +3005,7 @@ static void launch_selected_os(int idx, uint32_t logo_mode, int devcolor)
 
     s_want_rw        = (s_pref_rw && grant_sbs > 0u) ? 1u : 0u;
     s_want_native    = s_pref_native ? 1u : 0u;
+    s_want_cpu_mhz   = (s_pref_cpu_mhz == 532u || s_pref_cpu_mhz == 684u) ? (uint32_t)s_pref_cpu_mhz : 342u;
     s_logo_mode      = logo_mode;
     s_light_bezel    = detect_light_bezel(devcolor);
     s_devcolor       = (int32_t)devcolor;
@@ -2984,12 +3027,16 @@ static void show_view(lv_obj_t *v)
     if (s_view_list)     lv_obj_add_flag(s_view_list, LV_OBJ_FLAG_HIDDEN);
     if (s_view_detail)   lv_obj_add_flag(s_view_detail, LV_OBJ_FLAG_HIDDEN);
     if (s_view_settings) lv_obj_add_flag(s_view_settings, LV_OBJ_FLAG_HIDDEN);
+    if (s_view_autoboot) lv_obj_add_flag(s_view_autoboot, LV_OBJ_FLAG_HIDDEN);
+    if (s_view_oc)       lv_obj_add_flag(s_view_oc, LV_OBJ_FLAG_HIDDEN);
     if (v) lv_obj_clear_flag(v, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void refresh_list_view(void);
 static void refresh_detail_view(void);
 static void refresh_settings_view(void);
+static void refresh_autoboot_view(void);
+static void refresh_oc_view(void);
 
 static void on_back_to_list(lv_event_t *e)
 {
@@ -3005,6 +3052,22 @@ static void on_open_settings(lv_event_t *e)
     if (s_boot_stage != 0) return;
     refresh_settings_view();
     show_view(s_view_settings);
+}
+
+static void on_open_autoboot(lv_event_t *e)
+{
+    (void)e;
+    if (s_boot_stage != 0) return;
+    refresh_autoboot_view();
+    show_view(s_view_autoboot);
+}
+
+static void on_open_oc(lv_event_t *e)
+{
+    (void)e;
+    if (s_boot_stage != 0) return;
+    refresh_oc_view();
+    show_view(s_view_oc);
 }
 
 static void on_os_row_click(lv_event_t *e)
@@ -3046,26 +3109,53 @@ static void on_detail_autoboot_toggle(lv_event_t *e)
     set_autoboot_target(on ? s_imgs[s_sel_idx].filename : NULL);
 }
 
-static void on_settings_clear_autoboot(lv_event_t *e)
+static void on_autoboot_select(lv_event_t *e)
 {
-    (void)e;
-    if (s_autoboot_img[0]) {
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx < 0)
         set_autoboot_target(NULL);
-        refresh_settings_view();
-    }
+    else if (idx < s_num_imgs)
+        set_autoboot_target(s_imgs[idx].filename);
+    refresh_autoboot_view();
+}
+
+static void on_oc_select(lv_event_t *e)
+{
+    uint32_t mhz = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
+    if (mhz != 342u && mhz != 532u && mhz != 684u) mhz = 342u;
+    s_pref_cpu_mhz = (uint16_t)mhz;
+    save_settings();
+    refresh_oc_view();
 }
 
 static void on_settings_toggle(lv_event_t *e)
 {
     (void)e;
-    s_pref_rw             = 1u;
-    s_pref_native         = 1u;
-    s_pref_verbose        = (s_set_sw_verbose && lv_obj_has_state(s_set_sw_verbose, LV_STATE_CHECKED)) ? 1u : 0u;
-    s_pref_bypass_disable = (s_set_sw_bypass  && lv_obj_has_state(s_set_sw_bypass,  LV_STATE_CHECKED)) ? 1u : 0u;
+    if (s_set_sw_rw)
+        s_pref_rw = lv_obj_has_state(s_set_sw_rw, LV_STATE_CHECKED) ? 1u : 0u;
+    s_pref_native = 1u;
+    if (s_set_sw_verbose)
+        s_pref_verbose = lv_obj_has_state(s_set_sw_verbose, LV_STATE_CHECKED) ? 1u : 0u;
+    if (s_set_sw_bypass)
+        s_pref_bypass_disable = lv_obj_has_state(s_set_sw_bypass, LV_STATE_CHECKED) ? 1u : 0u;
     save_settings();
 }
 
-static lv_obj_t *make_header(lv_obj_t *parent, const char *title_txt, bool has_back,
+static void on_settings_reset(lv_event_t *e)
+{
+    (void)e;
+    s_autoboot_img[0] = '\0';
+    s_pref_cpu_mhz = 342u;
+    s_pref_verbose = 0u;
+    s_pref_rw = 1u;
+    s_pref_bypass_disable = 1u;
+    save_settings();
+    refresh_settings_view();
+    refresh_list_view();
+    refresh_detail_view();
+}
+
+static lv_obj_t *make_header(lv_obj_t *parent, const char *title_txt, const char *back_txt,
                              lv_event_cb_t back_cb, lv_obj_t **out_title)
 {
     lv_obj_t *hdr = lv_obj_create(parent);
@@ -3079,17 +3169,17 @@ static lv_obj_t *make_header(lv_obj_t *parent, const char *title_txt, bool has_b
     lv_obj_set_style_pad_all(hdr, 0, 0);
     lv_obj_clear_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
 
-    if (has_back) {
+    if (back_txt && back_cb) {
         lv_obj_t *back = lv_button_create(hdr);
-        lv_obj_set_size(back, 64, 34);
-        lv_obj_align(back, LV_ALIGN_LEFT_MID, 6, 0);
+        lv_obj_set_size(back, 68, 34);
+        lv_obj_align(back, LV_ALIGN_LEFT_MID, 4, 0);
         lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, 0);
         lv_obj_set_style_shadow_width(back, 0, 0);
         lv_obj_set_style_pad_all(back, 0, 0);
         lv_obj_add_event_cb(back, back_cb, LV_EVENT_CLICKED, NULL);
 
         lv_obj_t *bl = lv_label_create(back);
-        lv_label_set_text(bl, LV_SYMBOL_LEFT " iOS");
+        lv_label_set_text(bl, back_txt);
         lv_obj_set_style_text_color(bl, lv_color_hex(s_accent_rgb), 0);
         lv_obj_set_style_text_font(bl, &lv_font_montserrat_14, 0);
         lv_obj_align(bl, LV_ALIGN_LEFT_MID, 4, 0);
@@ -3222,19 +3312,11 @@ static void refresh_detail_view(void)
     if (s_det_meta)
         lv_label_set_text(s_det_meta, meta);
 
-    char auto_lbl[40];
-    int ak = 0;
-    append_str(auto_lbl, &ak, sizeof(auto_lbl), "Auto Boot ");
-    append_str(auto_lbl, &ak, sizeof(auto_lbl), e->label);
     if (s_det_auto_lbl)
-        lv_label_set_text(s_det_auto_lbl, auto_lbl);
+        lv_label_set_text(s_det_auto_lbl, "Auto Boot");
 
-    char bl[32];
-    int bk = 0;
-    append_str(bl, &bk, sizeof(bl), "Boot ");
-    append_str(bl, &bk, sizeof(bl), e->label);
     if (s_det_btn_lbl)
-        lv_label_set_text(s_det_btn_lbl, bl);
+        lv_label_set_text(s_det_btn_lbl, "Boot");
 
     if (s_det_sw_auto) {
         if (s_autoboot_img[0] && cstr_eq_ci(s_autoboot_img, e->filename))
@@ -3254,29 +3336,154 @@ static void refresh_detail_view(void)
     }
 }
 
+static lv_obj_t *make_check_row(lv_obj_t *list, const char *title, bool checked,
+                                lv_event_cb_t cb, void *user_data)
+{
+    lv_obj_t *row = lv_obj_create(list);
+    lv_obj_set_size(row, 240, 46);
+    lv_obj_set_style_bg_color(row, lv_color_hex(0x161b22), 0);
+    lv_obj_set_style_bg_color(row, lv_color_hex(0x1f2937), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(row, 1, 0);
+    lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_color(row, lv_color_hex(0x21262d), 0);
+    lv_obj_set_style_radius(row, 0, 0);
+    lv_obj_set_style_pad_all(row, 0, 0);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    if (cb) {
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, cb, LV_EVENT_CLICKED, user_data);
+    }
+
+    lv_obj_t *lbl = lv_label_create(row);
+    lv_label_set_text(lbl, title);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xf0f6fc), 0);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 14, 0);
+
+    if (checked) {
+        lv_obj_t *ck = lv_label_create(row);
+        lv_label_set_text(ck, LV_SYMBOL_OK);
+        lv_obj_set_style_text_color(ck, lv_color_hex(s_accent_rgb), 0);
+        lv_obj_set_style_text_font(ck, &lv_font_montserrat_14, 0);
+        lv_obj_align(ck, LV_ALIGN_RIGHT_MID, -14, 0);
+    }
+    return row;
+}
+
 static void refresh_settings_view(void)
 {
     if (s_set_auto_val) {
         if (s_autoboot_img[0]) {
             char lbl[40];
             make_os_label(parse_ios_ver(s_autoboot_img), lbl, sizeof(lbl));
-            char txt[56];
-            int k = 0;
-            append_str(txt, &k, sizeof(txt), lbl);
-            append_str(txt, &k, sizeof(txt), " (tap to disable)");
-            lv_label_set_text(s_set_auto_val, txt);
+            lv_label_set_text(s_set_auto_val, lbl);
         } else {
-            lv_label_set_text(s_set_auto_val, "Off (select inside an OS)");
+            lv_label_set_text(s_set_auto_val, "Off");
         }
+    }
+    if (s_set_sw_rw) {
+        if (s_pref_rw) lv_obj_add_state(s_set_sw_rw, LV_STATE_CHECKED);
+        else lv_obj_clear_state(s_set_sw_rw, LV_STATE_CHECKED);
     }
     if (s_set_sw_verbose) {
         if (s_pref_verbose) lv_obj_add_state(s_set_sw_verbose, LV_STATE_CHECKED);
         else lv_obj_clear_state(s_set_sw_verbose, LV_STATE_CHECKED);
     }
-    if (s_set_sw_bypass) {
-        if (s_pref_bypass_disable) lv_obj_add_state(s_set_sw_bypass, LV_STATE_CHECKED);
-        else lv_obj_clear_state(s_set_sw_bypass, LV_STATE_CHECKED);
+    if (s_set_oc_val) {
+        if (s_pref_cpu_mhz == 684u)
+            lv_label_set_text(s_set_oc_val, "684 MHz");
+        else if (s_pref_cpu_mhz == 532u)
+            lv_label_set_text(s_set_oc_val, "532 MHz");
+        else
+            lv_label_set_text(s_set_oc_val, "Stock (342 MHz)");
     }
+}
+
+static void refresh_autoboot_view(void)
+{
+    if (!s_autoboot_scroll) return;
+    lv_obj_clean(s_autoboot_scroll);
+    s_set_sw_bypass = NULL;
+
+    make_check_row(s_autoboot_scroll, "Off", s_autoboot_img[0] == '\0',
+                   on_autoboot_select, (void *)(intptr_t)-1);
+    for (int i = 0; i < s_num_imgs; i++) {
+        bool sel = (s_autoboot_img[0] && cstr_eq_ci(s_autoboot_img, s_imgs[i].filename));
+        make_check_row(s_autoboot_scroll, s_imgs[i].label, sel,
+                       on_autoboot_select, (void *)(intptr_t)i);
+    }
+
+    lv_obj_t *sep = lv_obj_create(s_autoboot_scroll);
+    lv_obj_set_size(sep, 240, 14);
+    lv_obj_set_style_bg_color(sep, lv_color_hex(0x090d12), 0);
+    lv_obj_set_style_border_width(sep, 0, 0);
+    lv_obj_set_style_radius(sep, 0, 0);
+    lv_obj_clear_flag(sep, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *row = lv_obj_create(s_autoboot_scroll);
+    lv_obj_set_size(row, 240, 48);
+    lv_obj_set_style_bg_color(row, lv_color_hex(0x161b22), 0);
+    lv_obj_set_style_border_width(row, 1, 0);
+    lv_obj_set_style_border_side(row, LV_BORDER_SIDE_TOP | LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_color(row, lv_color_hex(0x21262d), 0);
+    lv_obj_set_style_radius(row, 0, 0);
+    lv_obj_set_style_pad_all(row, 0, 0);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lbl = lv_label_create(row);
+    lv_label_set_text(lbl, "Bypass Disables Auto");
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xf0f6fc), 0);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 14, 0);
+
+    s_set_sw_bypass = lv_switch_create(row);
+    lv_obj_set_size(s_set_sw_bypass, 46, 24);
+    lv_obj_align(s_set_sw_bypass, LV_ALIGN_RIGHT_MID, -14, 0);
+    if (s_pref_bypass_disable) lv_obj_add_state(s_set_sw_bypass, LV_STATE_CHECKED);
+    lv_obj_add_event_cb(s_set_sw_bypass, on_settings_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+
+    lv_obj_t *hint_box = lv_obj_create(s_autoboot_scroll);
+    lv_obj_set_size(hint_box, 240, 46);
+    lv_obj_set_style_bg_opa(hint_box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(hint_box, 0, 0);
+    lv_obj_set_style_pad_all(hint_box, 6, 0);
+    lv_obj_clear_flag(hint_box, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *sh = lv_label_create(hint_box);
+    lv_label_set_text(sh, "Hold Vol+ at startup to bypass\nAuto Boot and enter iPod");
+    lv_obj_set_style_text_color(sh, lv_color_hex(0x8b949e), 0);
+    lv_obj_set_style_text_font(sh, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_align(sh, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(sh, LV_ALIGN_CENTER, 0, 0);
+}
+
+static void refresh_oc_view(void)
+{
+    if (!s_oc_scroll) return;
+    lv_obj_clean(s_oc_scroll);
+
+    make_check_row(s_oc_scroll, "Stock (342 MHz)", s_pref_cpu_mhz != 532u && s_pref_cpu_mhz != 684u,
+                   on_oc_select, (void *)(uintptr_t)342u);
+    make_check_row(s_oc_scroll, "532 MHz", s_pref_cpu_mhz == 532u,
+                   on_oc_select, (void *)(uintptr_t)532u);
+    make_check_row(s_oc_scroll, "684 MHz", s_pref_cpu_mhz == 684u,
+                   on_oc_select, (void *)(uintptr_t)684u);
+
+    lv_obj_t *hint_box = lv_obj_create(s_oc_scroll);
+    lv_obj_set_size(hint_box, 240, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(hint_box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(hint_box, 0, 0);
+    lv_obj_set_style_pad_all(hint_box, 12, 0);
+    lv_obj_clear_flag(hint_box, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *sh = lv_label_create(hint_box);
+    lv_obj_set_width(sh, 216);
+    lv_label_set_long_mode(sh, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(sh, "Stock 342 MHz is safest across all units. Higher clocks may cause instability on some devices.");
+    lv_obj_set_style_text_color(sh, lv_color_hex(0x8b949e), 0);
+    lv_obj_set_style_text_font(sh, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_align(sh, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(sh, LV_ALIGN_TOP_MID, 0, 4);
 }
 
 static lv_obj_t *make_view_container(lv_obj_t *scr)
@@ -3367,7 +3574,7 @@ HB_APP_ENTRY(payload_entry)
 
     /* ---- View 1: Main Table View ---- */
     s_view_list = make_view_container(scr);
-    make_header(s_view_list, "iOS", false, NULL, NULL);
+    make_header(s_view_list, "iOS", NULL, NULL, NULL);
 
     s_list_scroll = lv_obj_create(s_view_list);
     lv_obj_set_size(s_list_scroll, 240, 432 - 44);
@@ -3381,7 +3588,7 @@ HB_APP_ENTRY(payload_entry)
 
     /* ---- View 2: OS Detail Drill-In View ---- */
     s_view_detail = make_view_container(scr);
-    make_header(s_view_detail, "iOS", true, on_back_to_list, &s_det_title);
+    make_header(s_view_detail, "iOS", LV_SYMBOL_LEFT " iOS", on_back_to_list, &s_det_title);
 
     /* Hero section with official iOS release logo */
     s_det_logo = lv_image_create(s_view_detail);
@@ -3402,7 +3609,7 @@ HB_APP_ENTRY(payload_entry)
     lv_obj_set_style_text_font(s_det_meta, &lv_font_montserrat_14, 0);
     lv_obj_align(s_det_meta, LV_ALIGN_TOP_MID, 0, 172);
 
-    s_det_sw_auto = make_switch_row(s_view_detail, 206, "Auto Boot iOS",
+    s_det_sw_auto = make_switch_row(s_view_detail, 206, "Auto Boot",
                                     on_detail_autoboot_toggle, &s_det_auto_lbl);
 
     lv_obj_t *hint = lv_label_create(s_view_detail);
@@ -3422,24 +3629,25 @@ HB_APP_ENTRY(payload_entry)
     lv_obj_t *btn = lv_button_create(s_view_detail);
     lv_obj_set_size(btn, 212, 54);
     lv_obj_align(btn, LV_ALIGN_BOTTOM_MID, 0, -18);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(0x238636), 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(s_accent_rgb), 0);
     lv_obj_set_style_radius(btn, 14, 0);
     lv_obj_add_event_cb(btn, on_detail_boot_click, LV_EVENT_CLICKED, NULL);
 
     s_det_btn_lbl = lv_label_create(btn);
-    lv_label_set_text(s_det_btn_lbl, "Boot iOS");
+    lv_label_set_text(s_det_btn_lbl, "Boot");
     lv_obj_set_style_text_color(s_det_btn_lbl, lv_color_hex(0xffffff), 0);
     lv_obj_set_style_text_font(s_det_btn_lbl, &lv_font_montserrat_20, 0);
     lv_obj_center(s_det_btn_lbl);
 
     /* ---- View 3: Boot Settings Drill-In View ---- */
     s_view_settings = make_view_container(scr);
-    make_header(s_view_settings, "Boot Settings", true, on_back_to_list, NULL);
+    make_header(s_view_settings, "Boot Settings", LV_SYMBOL_LEFT " iOS", on_back_to_list, NULL);
 
     lv_obj_t *auto_row = lv_obj_create(s_view_settings);
     lv_obj_set_size(auto_row, 240, 56);
     lv_obj_align(auto_row, LV_ALIGN_TOP_MID, 0, 56);
     lv_obj_set_style_bg_color(auto_row, lv_color_hex(0x161b22), 0);
+    lv_obj_set_style_bg_color(auto_row, lv_color_hex(0x1f2937), LV_STATE_PRESSED);
     lv_obj_set_style_border_width(auto_row, 1, 0);
     lv_obj_set_style_border_side(auto_row, LV_BORDER_SIDE_TOP | LV_BORDER_SIDE_BOTTOM, 0);
     lv_obj_set_style_border_color(auto_row, lv_color_hex(0x21262d), 0);
@@ -3447,10 +3655,10 @@ HB_APP_ENTRY(payload_entry)
     lv_obj_set_style_pad_all(auto_row, 0, 0);
     lv_obj_clear_flag(auto_row, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(auto_row, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(auto_row, on_settings_clear_autoboot, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(auto_row, on_open_autoboot, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *al1 = lv_label_create(auto_row);
-    lv_label_set_text(al1, "Auto-Boot on Startup");
+    lv_label_set_text(al1, "Auto Boot");
     lv_obj_set_style_text_color(al1, lv_color_hex(0xf0f6fc), 0);
     lv_obj_set_style_text_font(al1, &lv_font_montserrat_14, 0);
     lv_obj_align(al1, LV_ALIGN_LEFT_MID, 14, -10);
@@ -3461,15 +3669,91 @@ HB_APP_ENTRY(payload_entry)
     lv_obj_set_style_text_font(s_set_auto_val, &lv_font_montserrat_14, 0);
     lv_obj_align(s_set_auto_val, LV_ALIGN_LEFT_MID, 14, 10);
 
-    s_set_sw_verbose = make_switch_row(s_view_settings, 126, "Verbose Boot", on_settings_toggle, NULL);
-    s_set_sw_bypass  = make_switch_row(s_view_settings, 186, "Bypass Disables Auto", on_settings_toggle, NULL);
+    lv_obj_t *ach = lv_label_create(auto_row);
+    lv_label_set_text(ach, LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_color(ach, lv_color_hex(0x6e7681), 0);
+    lv_obj_set_style_text_font(ach, &lv_font_montserrat_14, 0);
+    lv_obj_align(ach, LV_ALIGN_RIGHT_MID, -14, 0);
 
-    lv_obj_t *sh = lv_label_create(s_view_settings);
-    lv_label_set_text(sh, "Hold Vol+ at startup to bypass\nAuto-Boot (or turn it off)");
-    lv_obj_set_style_text_color(sh, lv_color_hex(0x8b949e), 0);
-    lv_obj_set_style_text_font(sh, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_align(sh, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(sh, LV_ALIGN_TOP_MID, 0, 250);
+    lv_obj_t *oc_row = lv_obj_create(s_view_settings);
+    lv_obj_set_size(oc_row, 240, 56);
+    lv_obj_align(oc_row, LV_ALIGN_TOP_MID, 0, 122);
+    lv_obj_set_style_bg_color(oc_row, lv_color_hex(0x161b22), 0);
+    lv_obj_set_style_bg_color(oc_row, lv_color_hex(0x1f2937), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(oc_row, 1, 0);
+    lv_obj_set_style_border_side(oc_row, LV_BORDER_SIDE_TOP | LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_color(oc_row, lv_color_hex(0x21262d), 0);
+    lv_obj_set_style_radius(oc_row, 0, 0);
+    lv_obj_set_style_pad_all(oc_row, 0, 0);
+    lv_obj_clear_flag(oc_row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(oc_row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(oc_row, on_open_oc, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *ocl1 = lv_label_create(oc_row);
+    lv_label_set_text(ocl1, "CPU Overclock");
+    lv_obj_set_style_text_color(ocl1, lv_color_hex(0xf0f6fc), 0);
+    lv_obj_set_style_text_font(ocl1, &lv_font_montserrat_14, 0);
+    lv_obj_align(ocl1, LV_ALIGN_LEFT_MID, 14, -10);
+
+    s_set_oc_val = lv_label_create(oc_row);
+    lv_label_set_text(s_set_oc_val, "Stock (342 MHz)");
+    lv_obj_set_style_text_color(s_set_oc_val, lv_color_hex(s_accent_rgb), 0);
+    lv_obj_set_style_text_font(s_set_oc_val, &lv_font_montserrat_14, 0);
+    lv_obj_align(s_set_oc_val, LV_ALIGN_LEFT_MID, 14, 10);
+
+    lv_obj_t *och = lv_label_create(oc_row);
+    lv_label_set_text(och, LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_color(och, lv_color_hex(0x6e7681), 0);
+    lv_obj_set_style_text_font(och, &lv_font_montserrat_14, 0);
+    lv_obj_align(och, LV_ALIGN_RIGHT_MID, -14, 0);
+
+    s_set_sw_verbose = make_switch_row(s_view_settings, 188, "Verbose Boot", on_settings_toggle, NULL);
+    s_set_sw_rw      = make_switch_row(s_view_settings, 246, "Persistent Storage", on_settings_toggle, NULL);
+
+    lv_obj_t *reset_btn = lv_button_create(s_view_settings);
+    lv_obj_set_size(reset_btn, 212, 44);
+    lv_obj_align(reset_btn, LV_ALIGN_BOTTOM_MID, 0, -18);
+    lv_obj_set_style_bg_color(reset_btn, lv_color_hex(0x21262d), 0);
+    lv_obj_set_style_bg_color(reset_btn, lv_color_hex(0x30363d), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(reset_btn, 1, 0);
+    lv_obj_set_style_border_color(reset_btn, lv_color_hex(0x30363d), 0);
+    lv_obj_set_style_radius(reset_btn, 12, 0);
+    lv_obj_set_style_shadow_width(reset_btn, 0, 0);
+    lv_obj_add_event_cb(reset_btn, on_settings_reset, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *rlbl = lv_label_create(reset_btn);
+    lv_label_set_text(rlbl, "Reset");
+    lv_obj_set_style_text_color(rlbl, lv_color_hex(0xf87171), 0);
+    lv_obj_set_style_text_font(rlbl, &lv_font_montserrat_16, 0);
+    lv_obj_center(rlbl);
+
+    /* ---- View 4: Auto Boot Drill-In View ---- */
+    s_view_autoboot = make_view_container(scr);
+    make_header(s_view_autoboot, "Auto Boot", LV_SYMBOL_LEFT " Back", on_open_settings, NULL);
+
+    s_autoboot_scroll = lv_obj_create(s_view_autoboot);
+    lv_obj_set_size(s_autoboot_scroll, 240, 432 - 44);
+    lv_obj_align(s_autoboot_scroll, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_opa(s_autoboot_scroll, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_autoboot_scroll, 0, 0);
+    lv_obj_set_style_pad_all(s_autoboot_scroll, 0, 0);
+    lv_obj_set_style_pad_row(s_autoboot_scroll, 0, 0);
+    lv_obj_set_flex_flow(s_autoboot_scroll, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(s_autoboot_scroll, LV_DIR_VER);
+
+    /* ---- View 5: CPU Overclock Drill-In View ---- */
+    s_view_oc = make_view_container(scr);
+    make_header(s_view_oc, "CPU Overclock", LV_SYMBOL_LEFT " Back", on_open_settings, NULL);
+
+    s_oc_scroll = lv_obj_create(s_view_oc);
+    lv_obj_set_size(s_oc_scroll, 240, 432 - 44);
+    lv_obj_align(s_oc_scroll, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_opa(s_oc_scroll, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_oc_scroll, 0, 0);
+    lv_obj_set_style_pad_all(s_oc_scroll, 0, 0);
+    lv_obj_set_style_pad_row(s_oc_scroll, 0, 0);
+    lv_obj_set_flex_flow(s_oc_scroll, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(s_oc_scroll, LV_DIR_VER);
 
     refresh_list_view();
     show_view(s_view_list);

@@ -59,9 +59,10 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(set(archive.namelist()), {
                     'Apps/' + p.relative_to(apps).as_posix()
                     for p in apps.rglob('*') if p.is_file() and p.relative_to(apps).parts[0] != 'Startup'
-                    and p.name != 'AllApps.pack'} | {'Library/resident.hbapp', 'Data/Contacts/items.txt'})
+                    and p.name != 'AllApps.pack'} | {'Library/resident.hbapp', 'Data/Contacts/items.txt', 'iOS/README.txt'})
                 self.assertEqual(archive.read('Library/resident.hbapp'), (firmware / 'Library/resident.hbapp').read_bytes())
                 self.assertEqual(archive.read('Data/Contacts/items.txt'), b'Sample contact\n')
+                self.assertEqual(archive.read('iOS/README.txt').decode('utf-8'), release.IOS_FOLDER_README)
                 self.assertFalse(any('/Startup/' in name for name in archive.namelist()))
                 self.assertNotIn('Apps/AllApps.pack', archive.namelist())
             manifest = json.loads((root / 'out/build.json').read_text())

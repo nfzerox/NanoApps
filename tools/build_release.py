@@ -26,6 +26,16 @@ RUNTIME_FILES = {'loader.hbapp'}
 # production disk ZIP.
 EXCLUDED_APPS = {'benchmark', 'stress', 'widgets', 'freeram', 'lap'}
 
+IOS_FOLDER_README = (
+    "To install iOS on iPod nano, visit: https://github.com/nfzerox/iOSOniPodNano\n"
+    "\n"
+    "After downloading iOS on your Mac or PC, copy xnu_ios.bin and your unzipped\n"
+    "iOS *.img file(s) into this folder.\n"
+    "\n"
+    "All iOS releases share the same xnu_ios.bin kernel file, and you can place\n"
+    "multiple .img files inside the iOS folder at the top level of your iPod's disk.\n"
+)
+
 
 def release_apps():
     return sorted(d.name for d in (ROOT / 'apps').iterdir()
@@ -93,6 +103,10 @@ def package_release(apps, firmware, records, output, commit):
                     member.compress_type = zipfile.ZIP_DEFLATED
                     member.external_attr = 0o100644 << 16
                     archive.writestr(member, path.read_bytes())
+            ios_readme = zipfile.ZipInfo('iOS/README.txt')
+            ios_readme.compress_type = zipfile.ZIP_DEFLATED
+            ios_readme.external_attr = 0o100644 << 16
+            archive.writestr(ios_readme, IOS_FOLDER_README.encode('utf-8'))
         with zipfile.ZipFile(disk) as archive:
             if archive.testzip():
                 raise ValueError('disk ZIP failed CRC verification')
