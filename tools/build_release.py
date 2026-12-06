@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_FILES = {'loader.hbapp'}
 # Keep LVGL diagnostics and developer tools available to developers, outside the
 # production disk ZIP.
-EXCLUDED_APPS = {'benchmark', 'stress', 'widgets', 'freeram', 'lap'}
+EXCLUDED_APPS = {'benchmark', 'stress', 'widgets', 'freeram', 'lap', 'statusicon'}
 
 IOS_FOLDER_README = (
     "To install iOS on iPod nano, visit: https://github.com/nfzerox/iOSOniPodNano\n"
