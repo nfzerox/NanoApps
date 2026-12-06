@@ -230,6 +230,8 @@ static int hb_posttouch_hook(void *self)
                      s_shared.touch_snap.finger[q]);
     s_shared.touch_snap.seq++;
     s_shared.touch_snap.magic = HB_TOUCH_SNAP_MAGIC;
+    hb_dock_ui_poll();
+    hb_earpods_ui_poll();
     return ((posttouch_t)TRAMP(s_posttouch_tramp))(self);
 }
 
@@ -1577,6 +1579,7 @@ static int action_hook(void *self, const char *name, void *msg)
      * left patched in DRAM is simply overwritten. */
     if (!s_hooks_patched) {
         s_hooks_patched = 1;
+        hb_sled_init();
         int bt_fix = hb_bluetooth_fix();
         int dock_fix = hb_dock_fix();
         hb_trace_log("BTFIX   ", (uint32_t)bt_fix, 0);
@@ -1619,6 +1622,9 @@ static int action_hook(void *self, const char *name, void *msg)
                                            BATT_STATUS_STOCK, sizeof BATT_STATUS_STOCK);
         hb_trace_log("BATTPCH ", *(uint32_t *)(uintptr_t)A_BATT_LEVEL,
                                  *(uint32_t *)(uintptr_t)A_BATT_STATUS);
+        /* SVC #70 cleans D-cache only; evict any already-cached firmware lines
+         * (e.g. BT A2DP send loop or dock ID writer) from L1 I-cache now. */
+        hb_icache_sweep();
 
 #if HB_REC_INTERCEPT
         hb_rec_install();       /* singleton-controller message handler filter for the capture timer */
@@ -1627,6 +1633,8 @@ static int action_hook(void *self, const char *name, void *msg)
         /* File I/O yields to other tasks, so it must not run until the firmware
          * entries above point at this image. */
         save_last_trace();
+        int earpods_fix = hb_earpods_fix();
+        hb_trace_log("EARPODS ", (uint32_t)earpods_fix, 0);
     }
 
     /* (3) Once per boot: register every app from the on-disk .app PACK. The pack

@@ -407,13 +407,16 @@ void glMaterialf(GLenum face, GLenum pname, GLfloat param)
 { ((void (*)(void *, GLenum, GLenum, GLfloat))FN(A_m_glMaterialf))(GC(), face, pname, param); }
 
 #define GC_NORMAL_OFF   0x160u   /* current normal attribute (x,y,z floats) */
-#define GC_ALPHAREF_OFF 0x3d0u   /* alpha-func reference field (live
-                                  * glBlendFunc writes the blend factor field at gc+0x3d4,
-                                  * so this prior field is 0x3d0). */
+#define GC_ALPHAREF_OFF 0x3d0u   /* alpha-func word in the real GL state (A_OGL_GETTLS):
+                                  * compare func in bits 31-29 (GL_NEVER = 0), ref
+                                  * 0-255 in bits 28-21; read by the OS state builder
+                                  * 0x08102784, next to glBlendFunc's word at +0x3d4. */
 #define GC_DIRTY_OFF    0x5d4u   /* context dirty-mask (confirmed via live glDepthFunc/
                                   * glBlendFunc/glDrawArrays — NOT 0x1500, which was wrong
                                   * and silently corrupted the field there) */
-#define GL_DIRTY_ISPTSP_TSPOBJ 0x3u   /* ISP-TSP | TSP-object dirty bits */
+#define GL_DIRTY_BLEND  0x1u     /* the bit glBlendFunc and glEnable(GL_ALPHA_TEST) set;
+                                  * the draw-time validation 0x0810bb38 then rebuilds the
+                                  * object words (0x08102784, dirty bits 0x2003) */
 
 void glNormal3f(GLfloat nx, GLfloat ny, GLfloat nz)
 {
@@ -425,9 +428,17 @@ void glNormal3f(GLfloat nx, GLfloat ny, GLfloat nz)
     *(GLfloat *)(gc + GC_NORMAL_OFF + 8) = nz;
 }
 
+/* glAlphaFunc — the OS driver has none (its dispatch slot is null), so it is
+ * written here. It must write the real GL state from A_OGL_GETTLS, like the
+ * OS's own methods (glEnable 0x08484428, glBlendFunc 0x08480d64): the object
+ * at ctx+0x24 that gl_current_gc() returns is only the dispatch target, and
+ * writing there had no effect. With GL_ALPHA_TEST enabled the driver makes the
+ * object punch-through, which replaces the translucent pass: alpha-tested
+ * draws are not blended. Tests that always pass (GL_ALWAYS, GEQUAL 0, LEQUAL 1.0)
+ * count as off. Device-verified on DualNanoscreens' replay (cut-outs). */
 void glAlphaFunc(GLenum func, GLclampf ref)
 {
-    char *gc = (char *)gl_current_gc();
+    char *gc = (char *)((void *(*)(void))FN(A_OGL_GETTLS))();
     GLfloat c;
     GLuint r, packed, *p;
     if (!gc) return;
@@ -439,7 +450,7 @@ void glAlphaFunc(GLenum func, GLclampf ref)
     p = (GLuint *)(gc + GC_ALPHAREF_OFF);
     if (*p != packed) {
         *p = packed;
-        *(GLuint *)(gc + GC_DIRTY_OFF) |= GL_DIRTY_ISPTSP_TSPOBJ;
+        *(GLuint *)(gc + GC_DIRTY_OFF) |= GL_DIRTY_BLEND;
     }
 }
 

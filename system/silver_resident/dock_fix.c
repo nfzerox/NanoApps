@@ -14,9 +14,13 @@
 #define MEMCPY      0x0842d6e0u /* ARM entry */
 #define UI_POST     0x0802fbd9u
 #define UI_POST_OBJ 0x0842a995u
-#define PORT_STATE  0x08918558u
-#define POWER       0x080d0409u
-#define SLEEP       0x0842b1ddu
+#define PORT_STATE      0x08918558u
+#define ACC_FLAGS       0x08a944ccu /* +0xb1: accessory accepted */
+#define POWER           0x080d0409u
+#define SLEEP           0x0842b1ddu
+#define AUDIO_PLAYER    0x0841bfb5u /* void *audio_player(void) */
+#define AUDIO_SET_ROUTE 0x0824dd13u /* audio_player_set_route(player, route, 0): 0 HP, 1 MikeyBus */
+#define ACC_PROD_CMP    0x08025392u /* earpods.c changes "cmp r0,#2" -> "cmp r0,#0xe1" */
 
 typedef uint32_t (*fn0)(void);
 typedef uint32_t (*fn1)(uint32_t);
@@ -34,17 +38,49 @@ static const uint8_t original[] = {
 };
 static uint8_t installed;
 static volatile uint8_t dock_seen;
+static volatile uint8_t dock_powered;
+
+static void dock_set_route(uint32_t route)
+{
+    void *player = ((void *(*)(void))AUDIO_PLAYER)();
+    if (player)
+        ((void (*)(void *, uint32_t, uint32_t))AUDIO_SET_ROUTE)(player, route, 0u);
+}
+
+void hb_dock_on_detach(void)
+{
+    if (!dock_powered) return;
+    dock_powered = 0;
+    dock_seen = 0;
+    dock_set_route(0u);
+    if (*(const volatile uint8_t *)PORT_STATE >= 4u)
+        ((fn2)POWER)(4u, 0u);
+}
+
+void hb_dock_ui_poll(void)
+{
+    if (!dock_powered) return;
+    uint8_t acc_ok = *(const volatile uint8_t *)(ACC_FLAGS + 0xb1u);
+    uint8_t state  = *(const volatile uint8_t *)PORT_STATE;
+    if (acc_ok == 0u || state == 0u)
+        hb_dock_on_detach();
+}
 
 static void dock_power_on(void)
 {
+    uint8_t seen_active = 0;
     for (unsigned i = 0; i < 40; i++) {
         if (!dock_seen) return;
         uint8_t state = *(volatile uint8_t *)PORT_STATE;
         if (state == 3) {
-            ((fn2)POWER)(4, 1);
+            dock_set_route(1u);
+            if (*(const volatile uint8_t *)PORT_STATE == 3u)
+                ((fn2)POWER)(4, 1);
+            dock_powered = 1;
             return;
         }
-        if (state == 0 || state >= 4) return;
+        if (state >= 4 || (seen_active && state == 0)) return;
+        if (state > 0) seen_active = 1;
         ((fn2)SLEEP)(25, 0);
     }
     /* No power call after timeout or detach. Stock detach turns power off. */
@@ -53,10 +89,14 @@ static void dock_power_on(void)
 static uint32_t dock_id_writer(uint32_t address)
 {
     volatile uint8_t *p = (volatile uint8_t *)address;
-    dock_seen = 0;
     if (p[1] != 2) return address; /* stock path does not consume this packet */
-    dock_seen = p[15] == 0x05 && p[16] == 0xac && p[18] == 0 && p[19] == 5;
-    if (dock_seen) p[19] = 2; /* accept this Apple dock, not every accessory */
+    int apple = p[15] == 0x05 && p[16] == 0xac && p[18] == 0;
+    int earpods_unlocked = (*(const volatile uint8_t *)ACC_PROD_CMP == 0xe1u);
+    dock_seen = apple && p[19] == 5;
+    /* Stock accepts product 1 or 2 identically; when earpods.c repurposes the
+     * second check (cmp r0,#2 -> #0xe1), map both A1717 (5) and product 2 to 1. */
+    if (dock_seen) p[19] = earpods_unlocked ? 1u : 2u;
+    else if (apple && p[19] == 2 && earpods_unlocked) p[19] = 1u;
     ((copy_fn)MEMCPY)((void *)ID_RECORD, (const void *)(address + 2), 26);
     uint32_t result = ((fn1)ID_NOTIFY)(ID_NOTIFY_OBJ);
     if (dock_seen)

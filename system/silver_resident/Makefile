@@ -4,7 +4,7 @@
 # (trampolines, vtable copies, trace ring, shared app state) is part of that
 # block; the stub zeroes it before calling payload_entry.
 APP_NAME := silver_resident
-SRCS     := silver_resident.c bluetooth_fix.c dock_fix.c ../../sdk/hb_app_catalog.c
+SRCS     := silver_resident.c bluetooth_fix.c dock_fix.c earpods.c ../../sdk/hb_app_catalog.c
 RELOC    := 1
 EXTRA_CFLAGS += -DHB_RAWMSG_TRACE
 include ../../sdk/hb_app.mk

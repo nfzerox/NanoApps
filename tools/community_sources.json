@@ -36,7 +36,7 @@
     },
     {
       "repository": "https://github.com/olievans123/nano7-untethered.git",
-      "commit": "7a0f097650f50cf2fbd244984e340db8c04827e3"
+      "commit": "5e841bfd9f55ebfcff0c1f5f38467fa0950e1ef8"
     },
     {
       "repository": "https://github.com/ninjaprawn/ipod_sun.git",
@@ -51,6 +51,6 @@
     "ports": "User-supplied original game assets required; excluded from default app discovery",
     "firmware-tests": "Superseded C6/96 publishers, fixed three-app release fixtures, and historical decoder scripts excluded; current C6/98 publisher and packaged-CFF checks maintained.",
     "generated-data": "Donor analysis output, prebuilt payloads, nested CI, firmware images and Apple bootloaders excluded from version control.",
-    "compatibility-fixes": "NanoBtFix and A1717 are automatic, byte-checked RAM fixes in the disk-loaded resident; no standalone repair apps or fixed-address payload."
+    "compatibility-fixes": "NanoBtFix, A1717 dock, and Lightning EarPods are automatic, byte-checked RAM fixes in the disk-loaded resident; no standalone repair apps or fixed-address payload."
   }
 }
