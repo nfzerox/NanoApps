@@ -51,6 +51,7 @@ SDK_SRCS := \
     $(SDK_DIR)/hb_sysfx.c \
     $(SDK_DIR)/hb_trace.c \
     $(SDK_DIR)/hb_shared.c \
+    $(SDK_DIR)/hb_statusicon.c \
     $(SDK_DIR)/hb_time.c \
     $(SDK_DIR)/hb_fpu.c \
     $(SDK_DIR)/hb_silver_app.c \
