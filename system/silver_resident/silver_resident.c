@@ -1714,6 +1714,403 @@ static int action_hook(void *self, const char *name, void *msg)
     return ((dispatch_t)HB_SILVER_HOME_DISPATCH_ORIG)(self, name, msg);
 }
 
+/* ---- Status-bar icons (hb_statusicon.h) -------------------------------------
+ * Apps register small 8-bit masks; the resident paints them into the status bar next
+ * to the stock icons (Bluetooth etc.), styled like the stock glyphs of that bar.
+ *
+ * The bar's battery is a TPowerStatusView, so its draw slot (+0xbc) is hooked as the
+ * way in: it finds the bar's composite view (TCompositeView) and gives that bar's text
+ * and full-width button children (instances only, via private vtable copies) a draw that
+ * ends by blitting our icons with the OS's own rect-copy into a graphics context focused
+ * on the bar. Only the last-drawn child that covers the icons paints, so nothing paints
+ * over them. */
+#define PWR_VT            0x087a4c0cu           /* TPowerStatusView vtable */
+#define PWR_DRAW_ORIG     0x082157e5u
+#define PWR_DTOR0_ORIG    0x08215879u
+#define PWR_DTOR1_ORIG    0x0821586bu
+#define ICO_GAP_FIRST     6                /* glyph to the stock icon next to it */
+#define ICO_GAP_NEXT      3                /* between our own icons */
+#define ICO_CENTRE_Y2     25               /* bar-local vertical centre of stock icons, x2 */
+#define VIEW_FRAME_OFF    0x1f0u
+#define STATUS_ICON_VT    0x08797774u      /* class of the bar's small status icons */
+#define BATT_ART_WHITE    0x0dad0174u      /* first battery artwork id of the white set */
+
+/* Icon table. Each icon keeps its 8-bit coverage mask and two renderings of it, one per
+ * bar style, built the way that bar draws its own glyphs (measured from the stock
+ * Bluetooth icon): dark/Home bar = flat #cdcdc7 over a 25% black shadow 2 px below;
+ * light bar = flat #666666 over a faint white highlight offset (1,1). The surface is
+ * one pixel wider and two taller than the mask to hold the shadow. */
+typedef struct {
+    uint8_t  used, visible, w, h;
+    uint8_t  mask[HB_STATUSICON_MAX_W * HB_STATUSICON_MAX_H];
+    uint32_t px[2][(HB_STATUSICON_MAX_W + 1) * (HB_STATUSICON_MAX_H + 2)];
+    uint8_t  dev[2][HB_GFX_DEVICE_BYTES] __attribute__((aligned(8)));
+    uint8_t  gfx[2][HB_GFX_CONTEXT_BYTES] __attribute__((aligned(8)));
+    void    *ctx[2];
+} sb_icon_t;
+static sb_icon_t s_sb[HB_STATUSICON_MAX] __attribute__((aligned(8)));
+static uint32_t s_pwr_draw_orig, s_pwr_dtor_orig[2];
+static void *volatile s_pwr_view;
+
+static uint32_t sb_cov(const sb_icon_t *ic, int x, int y)
+{
+    if (x < 0 || y < 0 || x >= ic->w || y >= ic->h) return 0;
+    return ic->mask[y * HB_STATUSICON_MAX_W + x];
+}
+
+static void sb_build(sb_icon_t *ic)
+{
+    static const struct { uint32_t fill, shade; uint8_t sa; int8_t dx, dy; } st[2] = {
+        { 0xc7cdcdu, 0x000000u, 64, 0, 2 },        /* 0xBBGGRR: #cdcdc7 on the dark bar */
+        { 0x666666u, 0xffffffu, 51, 1, 1 },
+    };
+    int W = ic->w + 1, H = ic->h + 2;
+    for (int k = 0; k < 2; k++) {
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                uint32_t ga = sb_cov(ic, x, y);
+                uint32_t sa = sb_cov(ic, x - st[k].dx, y - st[k].dy) * st[k].sa / 255u;
+                uint32_t oa = ga + sa * (255u - ga) / 255u, px = 0;
+                if (oa) {
+                    uint32_t wg = ga * 255u / oa;
+                    for (int sh = 0; sh < 24; sh += 8) {
+                        uint32_t c = (((st[k].fill >> sh) & 0xffu) * wg +
+                                      ((st[k].shade >> sh) & 0xffu) * (255u - wg)) / 255u;
+                        px |= c << sh;
+                    }
+                    px |= oa << 24;
+                }
+                ic->px[k][y * W + x] = px;
+            }
+        ic->ctx[k] = hb_silver_gfx_argb_surface(ic->dev[k], ic->gfx[k], ic->px[k], W, H);
+    }
+}
+
+static void hb_sb_repaint(void);
+
+/* ---- the API (hb_statusicon.h) ---- */
+static int sb_add(const uint8_t *mask, int w, int h)
+{
+    if (!mask || w <= 0 || h <= 0 || w > HB_STATUSICON_MAX_W || h > HB_STATUSICON_MAX_H)
+        return -22;
+    for (int id = 0; id < HB_STATUSICON_MAX; id++) {
+        sb_icon_t *ic = &s_sb[id];
+        if (ic->used) continue;
+        for (int i = 0; i < HB_STATUSICON_MAX_W * HB_STATUSICON_MAX_H; i++) ic->mask[i] = 0;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                ic->mask[y * HB_STATUSICON_MAX_W + x] = mask[y * w + x];
+        ic->w = (uint8_t)w; ic->h = (uint8_t)h; ic->visible = 0;
+        sb_build(ic);
+        ic->used = 1;                                 /* last: the draw task may be reading */
+        return id;
+    }
+    return -12;
+}
+
+static int sb_set_visible(int id, int visible)
+{
+    if (id < 0 || id >= HB_STATUSICON_MAX || !s_sb[id].used) return -9;
+    visible = visible ? 1 : 0;
+    if (s_sb[id].visible != visible) {
+        s_sb[id].visible = (uint8_t)visible;
+        hb_sb_repaint();
+    }
+    return 0;
+}
+
+static int sb_remove(int id)
+{
+    if (id < 0 || id >= HB_STATUSICON_MAX || !s_sb[id].used) return -9;
+    s_sb[id].visible = 0;
+    s_sb[id].used = 0;
+    hb_sb_repaint();
+    return 0;
+}
+
+static const hb_statusicon_api_t s_sb_api = {
+    HB_STATUSICON_API_MAGIC, HB_STATUSICON_API_VERSION, sizeof(hb_statusicon_api_t),
+    sb_add, sb_set_visible, sb_remove,
+};
+static const hb_statusicon_api_t *hb_statusicon_get(void) { return &s_sb_api; }
+
+#define TCV_VT            0x0879f9f0u           /* TCompositeView vtable */
+#define PWR_PARENT_OFF    0x198u                /* the bar's composite view */
+static uint32_t s_cv_vt[VTABLE_HDR_WORDS + VTABLE_COPY_SIZE / 4u] __attribute__((aligned(8)));
+#define CV_MAX 4
+static void *volatile s_cv_list[CV_MAX];   /* hooked bars, removed by their dtor */
+
+static void *hb_cv_dtor(void *self, int which)
+{
+    for (int i = 0; i < CV_MAX; i++)
+        if (s_cv_list[i] == self) s_cv_list[i] = 0;
+    return ((void *(*)(void *))(uintptr_t)(*(uint32_t *)(TCV_VT + 4u * (uint32_t)which)))(self);
+}
+__attribute__((section(".text.hook"), used, noinline))
+static void *cv_dtor0_hook(void *self) { return hb_cv_dtor(self, 0); }
+__attribute__((section(".text.hook"), used, noinline))
+static void *cv_dtor1_hook(void *self) { return hb_cv_dtor(self, 1); }
+
+static void hb_pwr_hook_parent(void *view)
+{
+    void *par = *(void **)((char *)view + PWR_PARENT_OFF);
+    if (!par || *(uint32_t *)par != TCV_VT)
+        return;                          /* already ours, or not a composite */
+    {
+        uint32_t *src = (uint32_t *)TCV_VT, *dst = &s_cv_vt[VTABLE_HDR_WORDS];
+        int i;
+        for (i = 0; i < CV_MAX && s_cv_list[i]; i++) ;
+        if (i == CV_MAX)
+            return;                      /* no slot: leave this bar stock */
+        if (dst[0x00u] != (((uint32_t)(uintptr_t)&cv_dtor0_hook) | 1u)) {
+            hb_copy_vtable(dst, src);
+            dst[0x00u] = ((uint32_t)(uintptr_t)&cv_dtor0_hook) | 1u;
+            dst[0x01u] = ((uint32_t)(uintptr_t)&cv_dtor1_hook) | 1u;
+        }
+        s_cv_list[i] = par;
+        *(uint32_t *)par = (uint32_t)(uintptr_t)dst;
+        hb_trace_log("CVHOOK  ", (uint32_t)(uintptr_t)par, (uint32_t)(uintptr_t)view);
+    }
+}
+
+/* Where the icons go, in bar coordinates. The Home bar keeps its status icons on the
+ * left edge (the icon slots sit at x < 100); other bars keep them on the right, next
+ * to the battery. Our icons follow the last visible stock icon of that run. */
+static int hb_sb_anchor(void *view, void *bar, int32_t *x_out)
+{
+    const int32_t *bf = (const int32_t *)((char *)view + VIEW_FRAME_OFF);   /* battery frame */
+    int32_t x0 = bf[1], left_x = 0, left_right = 0;
+    int left_layout = 0;
+    int n = *(int *)((char *)bar + 0x268u);
+    void **kids = *(void ***)((char *)bar + 0x26cu);
+    if (n > 0 && n <= 16 && kids && (uint32_t)(uintptr_t)kids >= 0x08000000u &&
+        (uint32_t)(uintptr_t)kids < 0x0c000000u) {
+        for (int i = 0; i < n; i++) {
+            const int32_t *f;
+            if (!kids[i] || *(uint32_t *)kids[i] != STATUS_ICON_VT) continue;
+            f = (const int32_t *)((char *)kids[i] + VIEW_FRAME_OFF);
+            if (f[1] < 100) {
+                left_layout = 1;
+                left_x = f[1];
+                if (f[3] - f[1] > 0 && f[3] > left_right) left_right = f[3];
+            }
+        }
+        if (!left_layout) {
+            for (int pass = 0; pass < 8; pass++) {
+                int moved = 0;
+                for (int i = 0; i < n; i++) {
+                    const int32_t *f;
+                    if (!kids[i] || *(uint32_t *)kids[i] != STATUS_ICON_VT) continue;
+                    f = (const int32_t *)((char *)kids[i] + VIEW_FRAME_OFF);
+                    if (f[3] - f[1] > 0 && f[3] >= x0 - 1 && f[3] <= x0 + 1 && f[1] < x0) {
+                        x0 = f[1];
+                        moved = 1;
+                    }
+                }
+                if (!moved) break;
+            }
+        }
+    }
+    *x_out = left_layout ? (left_right ? left_right : left_x) : x0;
+    return left_layout;
+}
+
+static int hb_is_ico_host(const void *c);
+
+/* Paint every visible icon into `bar`'s coordinates (clip = the bar). Called from the
+ * draw of the bar child that is drawn last over the icons' area, so nothing paints over
+ * them; only that child paints. */
+static void hb_ico_paint(void *bar, void *self)
+{
+    int n = *(int *)((char *)bar + 0x268u);
+    void **kids = *(void ***)((char *)bar + 0x26cu);
+    void *pv = 0;
+    int32_t r[HB_STATUSICON_MAX][4], u[4] = { 1000, 1000, -1000, -1000 }, x;
+    int ids[HB_STATUSICON_MAX], cnt = 0, left, k;
+    const uint32_t *art;
+    if (n <= 0 || n > 16 || !kids || (uint32_t)(uintptr_t)kids < 0x08000000u ||
+        (uint32_t)(uintptr_t)kids >= 0x0c000000u)
+        return;
+    for (int i = 0; i < HB_STATUSICON_MAX; i++)
+        if (s_sb[i].used && s_sb[i].visible) cnt++;
+    if (!cnt)
+        return;
+    for (int i = 0; i < n; i++)
+        if (kids[i] && *(uint32_t *)kids[i] == PWR_VT) pv = kids[i];
+    if (!pv)
+        return;
+    art = *(const uint32_t **)((char *)pv + 0x260u);
+    k = (art && art[0] == BATT_ART_WHITE) ? 0 : 1;
+    left = hb_sb_anchor(pv, bar, &x);
+    cnt = 0;
+    for (int id = 0; id < HB_STATUSICON_MAX; id++) {
+        const sb_icon_t *ic = &s_sb[id];
+        int W = ic->w + 1, H = ic->h + 2;
+        int32_t *q = r[cnt];
+        if (!ic->used || !ic->visible || !ic->ctx[k]) continue;
+        q[0] = (ICO_CENTRE_Y2 - ic->h) / 2;
+        q[2] = q[0] + H;
+        if (left) {
+            q[1] = x + (cnt ? ICO_GAP_NEXT : 0);
+            q[3] = q[1] + W;
+            x = q[3];
+        } else {
+            q[3] = x - (cnt ? ICO_GAP_NEXT : ICO_GAP_FIRST);
+            q[1] = q[3] - W;
+            x = q[1];
+        }
+        if (q[1] < 0 || q[3] > 240) return;
+        if (q[0] < u[0]) u[0] = q[0];
+        if (q[1] < u[1]) u[1] = q[1];
+        if (q[2] > u[2]) u[2] = q[2];
+        if (q[3] > u[3]) u[3] = q[3];
+        ids[cnt++] = id;
+    }
+    if (!cnt)
+        return;
+    {   /* only the last-drawn hooked child that covers the icons paints them */
+        void *host = 0;
+        for (int i = 0; i < n; i++) {
+            const int32_t *f;
+            if (!kids[i] || !hb_is_ico_host(kids[i])) continue;
+            f = (const int32_t *)((char *)kids[i] + VIEW_FRAME_OFF);
+            if (f[1] <= u[1] && f[3] >= u[3] && f[0] <= u[0] && f[2] >= u[2])
+                host = kids[i];
+        }
+        if (host != self)
+            return;
+    }
+    {
+        uint8_t gc[360] __attribute__((aligned(8)));
+        ((gfx0_t)(A_TGFX_CTOR | 1u))(gc);
+        ((gfx1p_t)(A_FOCUS_EXBORDER | 1u))(bar, gc);   /* default pen mode: alpha-blends like stock icons */
+        for (int i = 0; i < cnt; i++) {
+            const sb_icon_t *ic = &s_sb[ids[i]];
+            hb_silver_gfx_blit(gc, ic->ctx[k], ic->w + 1, ic->h + 2, r[i], 0xff);
+        }
+        ((gfx0_t)(A_TGFX_DTOR | 1u))(gc);
+    }
+}
+
+#define TTEXT_VT          0x087e9520u           /* TTextView vtable (the bar's title/clock) */
+#define TBTN_VT           0x087a5d58u           /* TBitmapButtonView vtable (full-bar tap area) */
+static uint32_t s_tl_vt[VTABLE_HDR_WORDS + VTABLE_COPY_SIZE / 4u] __attribute__((aligned(8)));
+static uint32_t s_bn_vt[VTABLE_HDR_WORDS + VTABLE_COPY_SIZE / 4u] __attribute__((aligned(8)));
+
+static int hb_is_ico_host(const void *c)
+{
+    uint32_t v = *(const uint32_t *)c;
+    return v == (uint32_t)(uintptr_t)&s_tl_vt[VTABLE_HDR_WORDS] ||
+           v == (uint32_t)(uintptr_t)&s_bn_vt[VTABLE_HDR_WORDS];
+}
+
+__attribute__((section(".text.hook"), used, noinline))
+static void tl_draw_hook(void *self, void *a1, const void *a2)
+{
+    ((void (*)(void *, void *, const void *))(uintptr_t)(*(uint32_t *)(TTEXT_VT + 0xbcu)))(self, a1, a2);
+    {
+        void *bar = *(void **)((char *)self + PWR_PARENT_OFF);
+        if (bar) hb_ico_paint(bar, self);
+    }
+}
+
+__attribute__((section(".text.hook"), used, noinline))
+static void bn_draw_hook(void *self, void *a1, const void *a2)
+{
+    ((void (*)(void *, void *, const void *))(uintptr_t)(*(uint32_t *)(TBTN_VT + 0xbcu)))(self, a1, a2);
+    {
+        void *bar = *(void **)((char *)self + PWR_PARENT_OFF);
+        if (bar) hb_ico_paint(bar, self);
+    }
+}
+
+/* Give the bar's text and full-width button views (instances only) a draw that ends
+ * with our glyph. */
+static void hb_pwr_hook_title(void *bar)
+{
+    int n = *(int *)((char *)bar + 0x268u);
+    void **kids = *(void ***)((char *)bar + 0x26cu);
+    if (n <= 0 || n > 16 || !kids || (uint32_t)(uintptr_t)kids < 0x08000000u ||
+        (uint32_t)(uintptr_t)kids >= 0x0c000000u)
+        return;
+    for (int i = 0; i < n; i++) {
+        void *c = kids[i];
+        uint32_t v;
+        if (!c) continue;
+        v = *(uint32_t *)c;
+        if (v == TTEXT_VT) {
+            uint32_t *dst = &s_tl_vt[VTABLE_HDR_WORDS];
+            if (dst[0xbcu / 4u] != (((uint32_t)(uintptr_t)&tl_draw_hook) | 1u)) {
+                hb_copy_vtable(dst, (const uint32_t *)TTEXT_VT);
+                dst[0xbcu / 4u] = ((uint32_t)(uintptr_t)&tl_draw_hook) | 1u;
+            }
+            *(uint32_t *)c = (uint32_t)(uintptr_t)dst;
+        } else if (v == TBTN_VT) {
+            uint32_t *dst = &s_bn_vt[VTABLE_HDR_WORDS];
+            if (dst[0xbcu / 4u] != (((uint32_t)(uintptr_t)&bn_draw_hook) | 1u)) {
+                hb_copy_vtable(dst, (const uint32_t *)TBTN_VT);
+                dst[0xbcu / 4u] = ((uint32_t)(uintptr_t)&bn_draw_hook) | 1u;
+            }
+            *(uint32_t *)c = (uint32_t)(uintptr_t)dst;
+        }
+    }
+}
+
+__attribute__((section(".text.hook"), used, noinline))
+static void pwr_draw_hook(void *view)
+{
+    void *bar;
+    ((void (*)(void *))(uintptr_t)s_pwr_draw_orig)(view);
+    if (view != s_pwr_view)
+        hb_trace_log("PWRVIEW ", (uint32_t)(uintptr_t)view, 0);
+    s_pwr_view = view;
+    hb_pwr_hook_parent(view);
+    bar = *(void **)((char *)view + PWR_PARENT_OFF);
+    if (bar)
+        hb_pwr_hook_title(bar);
+}
+
+/* Redraw every hooked bar (UI task): an icon appeared, disappeared or changed. */
+static void hb_sb_repaint(void)
+{
+    for (int i = 0; i < CV_MAX; i++) {
+        void *v = s_cv_list[i];
+        if (v) ((gfx0_t)(A_VIEW_INVAL | 1u))(v);
+    }
+}
+
+static void *hb_pwr_dtor(void *self, int which)
+{
+    if (self == s_pwr_view)
+        s_pwr_view = 0;
+    return s_pwr_dtor_orig[which]
+               ? ((void *(*)(void *))(uintptr_t)s_pwr_dtor_orig[which])(self) : self;
+}
+
+__attribute__((section(".text.hook"), used, noinline))
+static void *pwr_dtor0_hook(void *self) { return hb_pwr_dtor(self, 0); }
+__attribute__((section(".text.hook"), used, noinline))
+static void *pwr_dtor1_hook(void *self) { return hb_pwr_dtor(self, 1); }
+
+static void hb_install_status_icons(void)
+{
+    volatile uint32_t *vt = (volatile uint32_t *)(uintptr_t)PWR_VT;
+    uint32_t hd = ((uint32_t)(uintptr_t)&pwr_draw_hook) | 1u;
+    uint32_t d = vt[0xbc / 4u], d0 = vt[0], d1 = vt[1];
+    int ours = d == hd;
+    if (!ours && (d != PWR_DRAW_ORIG || d0 != PWR_DTOR0_ORIG || d1 != PWR_DTOR1_ORIG)) {
+        hb_trace_log("SBICONBD", d, d0);
+        return;
+    }
+    s_pwr_draw_orig = PWR_DRAW_ORIG;
+    s_pwr_dtor_orig[0] = PWR_DTOR0_ORIG;
+    s_pwr_dtor_orig[1] = PWR_DTOR1_ORIG;
+    hb_silver_uitask_hook(PWR_VT, 0x00, (void *)&pwr_dtor0_hook);
+    hb_silver_uitask_hook(PWR_VT, 0x04, (void *)&pwr_dtor1_hook);
+    hb_silver_uitask_hook(PWR_VT, 0xbc, (void *)&pwr_draw_hook);
+    hb_trace_log("SBICONOK", d, d0);
+}
+
 /* Entry, called once per boot by the heap bootstrap after it has loaded,
  * rebased and zeroed this image. Installs the home-controller hooks; the
  * bootstrap checks they point into this allocation before handing over. */
@@ -1734,6 +2131,8 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
     s_shared.version = HB_SHARED_VERSION;
     s_shared.trace   = hb_trace_log;
     s_shared.screenshot_mode = 1;      /* default Screenshot; the app sets mode 0/1/2 */
+    s_shared.statusicon.get   = hb_statusicon_get;
+    s_shared.statusicon.magic = HB_STATUSICON_SLOT_MAGIC;
     hb_shared = &s_shared;
 
     /* Find the previous boot's ring (DRAM survives a panic reboot) before our
@@ -1782,6 +2181,7 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
                                         (void *)&templ_hook);
     hb_trace_log("ARMED   ", p1, p2);
     hb_trace_log("ARMEDCML", p3, 0);
+    hb_install_status_icons();
 
 #if HB_REC_INTERCEPT
     hb_rec_install();

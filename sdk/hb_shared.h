@@ -15,6 +15,7 @@
 #define HB_SHARED_H
 
 #include <stdint.h>
+#include "hb_statusicon.h"
 
 #define HB_SHARED_MAGIC    0x48534248u   /* 'HBSH' */
 #define HB_SHARED_VERSION  2u
@@ -64,6 +65,9 @@ typedef struct hb_shared {
     hb_touch_snap_t touch_snap;
     /* Appended (version unchanged): pre-desktop cohesive Auto-Boot handoff. */
     hb_preboot_t preboot;
+    /* Appended (version unchanged): status-bar icons, see hb_statusicon.h. Check
+     * statusicon.magic == HB_STATUSICON_SLOT_MAGIC first: older residents end before it. */
+    hb_statusicon_slot_t statusicon;
 } hb_shared_t;
 
 /* Set by the image's entry (resident: its own block; app: the entry argument). */
