@@ -26,6 +26,7 @@
  */
 #include "hb_sdk.h"
 #include "compat_fixes.h"
+#include "bt_serial.h"
 #include "hb_silver_res.h"
 #include "hb_silver_uitask.h"
 #include "hb_silver_icon.h"
@@ -1573,6 +1574,10 @@ static int rawmsg_hook(void *self, void *msg)
 __attribute__((section(".text.hook"), used, noinline))
 static int action_hook(void *self, const char *name, void *msg)
 {
+    /* Bluetooth serial link upkeep (hb_bt.h). This dispatch hook is the context n7airpods proved
+     * safe for L2CAP work. Cheap when idle; opens nothing until an app asks. */
+    bt_serial_poll();
+
     /* (2) Once per boot: build every forwarding trampoline (in our .bss) from
      * the verified 39A10023 stock prologue, then point the firmware entry at our
      * hook. Always from the stock bytes, so a firmware entry a previous boot
@@ -2141,6 +2146,9 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
     s_shared.screenshot_mode = 1;      /* default Screenshot; the app sets mode 0/1/2 */
     s_shared.statusicon.get   = hb_statusicon_get;
     s_shared.statusicon.magic = HB_STATUSICON_SLOT_MAGIC;
+    bt_serial_init();
+    s_shared.bt.get   = bt_serial_api;
+    s_shared.bt.magic = HB_BT_SLOT_MAGIC;
     hb_shared = &s_shared;
 
     /* Find the previous boot's ring (DRAM survives a panic reboot) before our
