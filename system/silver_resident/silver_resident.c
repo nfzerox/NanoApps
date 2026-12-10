@@ -40,7 +40,130 @@
 #include "hb_app_bundle.h"
 #include "hb_app_catalog.h"
 #include "hb_shared.h"
+#include "hb_nettest.h"
 #include "hb_sysfx.h"
+#include "hb_net.h"
+#include "hb_tether.h"
+
+/* ---- netd: Bluetooth tethering daemon (system/netd) -------------------------
+ * Loaded from /Library/netd.hbapp the first time an app asks for networking and
+ * kept for the rest of the boot: its threads and Bluetooth callbacks must never
+ * point into freed memory. Runs on the UI task (hb_net() callers). */
+#define NETD_PATH "/Library/netd.hbapp"
+
+static const hb_net_api_t *s_net_api;
+static uint8_t s_net_load_failed;
+/* ---- Services netd's TLS asks of the host: the clock and physical entropy ----------- */
+
+static int32_t hb_days_from_civil(int32_t y, int32_t m, int32_t d)
+{
+    int32_t era, yoe, doy, doe;
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/* The iPod's clock (local time) as Unix seconds; 0 when it reads as unset. */
+static uint32_t hb_host_unix_time(void)
+{
+    hb_rtc_time_t t;
+    int32_t days;
+    hb_rtc_read(&t);
+    if (t.year < 2020 || t.year > 2099 || t.month < 1 || t.month > 12 || t.day_of_month < 1 ||
+        t.day_of_month > 31 || t.hours > 23 || t.minutes > 59 || t.seconds > 59)
+        return 0;
+    days = hb_days_from_civil(t.year, t.month, t.day_of_month);
+    return days < 0 ? 0 : (uint32_t)days * 86400u + (uint32_t)t.hours * 3600u +
+                              (uint32_t)t.minutes * 60u + t.seconds;
+}
+
+/* There is no hardware random generator we can reach, so the TLS random generator is
+ * seeded from physical noise: the accelerometer's and battery monitor's least
+ * significant bits, the jitter of the microsecond counter against cache and bus
+ * timing, the clock, and addresses. TLS hashes this (SHA-512) before use. */
+static uint32_t s_ent_pool[8], s_ent_ctr;
+
+static void hb_ent_absorb(uint32_t x)
+{
+    uint32_t i = s_ent_ctr++ & 7u;
+    uint32_t v = s_ent_pool[i] ^ x;
+    v = ((v << 7) | (v >> 25)) * 0x9e3779b1u;
+    s_ent_pool[i] = v ^ (v >> 15) ^ s_ent_pool[(i + 3u) & 7u];
+}
+
+static void hb_host_entropy(uint8_t *out, uint32_t len)
+{
+    volatile uint32_t sink[16];
+    int32_t acc[3];
+    uint32_t i, k, last = hb_time_uptime_us();
+    for (k = 0; k < 24; k++) {
+        for (i = 0; i < 40; i++) {                  /* timer jitter against memory timing */
+            uint32_t now = hb_time_uptime_us();
+            sink[(now ^ i) & 15u] = now + i;
+            hb_ent_absorb(now - last + sink[(i * 5u) & 15u]);
+            last = now;
+        }
+        hb_accel_read_raw((int32_t *)acc);
+        hb_ent_absorb((uint32_t)acc[0]); hb_ent_absorb((uint32_t)acc[1]); hb_ent_absorb((uint32_t)acc[2]);
+    }
+    hb_ent_absorb(hb_battery_voltage_mv());
+    hb_ent_absorb(hb_host_unix_time());
+    hb_ent_absorb((uint32_t)(uintptr_t)sink);
+    for (i = 0; i < len; i += 4) {
+        uint32_t w = 0x6a09e667u ^ i;
+        for (k = 0; k < 8; k++) {
+            w ^= s_ent_pool[k];
+            w = (w ^ (w >> 16)) * 0x85ebca6bu;
+            w = (w ^ (w >> 13)) * 0xc2b2ae35u;
+            w ^= w >> 16;
+        }
+        hb_ent_absorb(w ^ hb_time_uptime_us());
+        for (k = 0; k < 4 && i + k < len; k++)
+            out[i + k] = (uint8_t)(w >> (8u * k));
+    }
+}
+
+static void hb_netd_trace(const char *tag, uint32_t a, uint32_t b)
+{
+    hb_trace_log(tag, a, b);
+}
+
+static hb_netd_host_t s_netd_host = { HB_NETD_HOST_MAGIC, 3u, hb_netd_trace,
+                                     hb_host_unix_time, hb_host_entropy, 0, hb_fs_read };
+
+static const hb_net_api_t *hb_net_get(void)
+{
+    if (s_net_api || s_net_load_failed)
+        return s_net_api;
+    void *arena = 0;
+    uint8_t *base = 0;
+    uint32_t len = 0, span = 0, image = 0, version = 0;
+    void *entry = hb_reloc_load_file_checked_at(NETD_PATH, 0, &arena, &len, &base, &span,
+                                                &image, &version);
+    if (!entry) {
+        uint32_t st = hb_reloc_file_status();
+        hb_trace_log("NETDLOAD", st, len);
+        /* A missing file may be installed later this boot; anything else
+         * (checksum, ABI, allocation) will not fix itself. */
+        if ((st >> 24) != 1u)
+            s_net_load_failed = 1;
+        return 0;
+    }
+    const hb_net_api_t *api = ((hb_netd_entry_t)entry)(&s_netd_host);
+    if (!api || api->magic != HB_NET_API_MAGIC || api->version < HB_NET_API_VERSION ||
+        api->size < HB_NET_API_V1_SIZE) {
+        /* Keep the arena: the image may already have started something. */
+        hb_trace_log("NETDBAD ", (uint32_t)(uintptr_t)api, api ? api->version : 0);
+        s_net_load_failed = 1;
+        return 0;
+    }
+    hb_trace_log("NETDOK  ", (uint32_t)(uintptr_t)base, span);
+    s_net_api = api;
+    return api;
+}
 
 #define HB_MAX_APPS 64   /* registrar arrays + pagination cap (6/page x 10 pages) */
 
@@ -179,6 +302,37 @@ static const uint8_t GETRES_STOCK[10] = {
 
 typedef const void *(*getres_t)(void *db, uint32_t type, long id, uint32_t *size);
 
+/* Settings -> Tethering row (see re/SETTINGS_UI.md): the stock Settings menu
+ * keeps an unused conditional row (style +6, shown only when [self+0xf1] is set,
+ * i.e. with a sports kit). We lend that style to a Tethering row when the flag is
+ * clear, serve its label string ourselves and open the Tethering screen on tap. */
+#define SET_STR_TYPE     0x53747220u              /* 'Str ' resource type */
+#define SET_LABEL_ID     0x0dad11cau              /* text source of style +6 */
+static const char SET_LABEL_TEXT[] = "Tethering";
+static volatile uint8_t s_teth_row_on;            /* the row being built is ours */
+
+/* Native Tethering screen: the stock Settings > Music list (MUS_* below), pushed as
+ * usual, with its rows, labels and taps taken over for our instance. Each row reuses
+ * one of Music's cell styles and its text is served as the 'Str' resource that style
+ * asks for, only while our screen builds it. */
+#define TR_TEXT           40
+#define TR_ROWS           4
+#define TR_MAX_PHONES     3
+static char s_tr_label[TR_ROWS][TR_TEXT];
+static char s_tr_value[TR_ROWS][TR_TEXT];
+static void *volatile s_tr_cntlr;                   /* our Music-class instance, 0 when not on screen */
+static volatile uint8_t s_tr_push;                  /* creating our instance right now */
+static uint32_t s_tr_table_id = 0x0dad2005u;        /* table view id (learned from taps) */
+/* Music's cell styles ask for these 'Str' ids (see re/SETTINGS_UI.md). */
+#define STR_TITLE         0x0dad109du              /* "Music": the screen title */
+static const char TR_TITLE[] = "Tethering";
+#define STR_SW_LABEL      0x0dad10a9u
+#define STR_ROW_LABEL     0x0dad10a8u
+#define STR_ROW_VALUE     0x0dad10ebu
+#define STR_INFO_LABEL    0x0dad10a3u
+#define STR_INFO_VALUE    0x0dad110bu
+
+
 __attribute__((section(".text.hook"), used, noinline))
 static const void *getres_hook(void *db, uint32_t type, long id, uint32_t *size)
 {
@@ -188,6 +342,33 @@ static const void *getres_hook(void *db, uint32_t type, long id, uint32_t *size)
         const void *r = ((getres_t)TRAMP(s_getres_tramp))(SILVERDB_OBJ, type, id, size);
         if (r)
             return r;
+    }
+    if (type == SET_STR_TYPE && s_tr_push && id == (long)STR_TITLE) {
+        /* The navigation title is read while the screen is created. */
+        if (size) *size = sizeof TR_TITLE;
+        return TR_TITLE;
+    }
+    if (type == SET_STR_TYPE && s_tr_cntlr) {
+        /* Each of our three styles asks for its own ids, so the text is chosen by id
+         * (the table re-reads it when a row is pressed, outside the cell call). */
+        const char *t = 0;
+        if (id == (long)STR_SW_LABEL) t = s_tr_label[0];
+        else if (id == (long)STR_ROW_LABEL) t = s_tr_label[1];
+        else if (id == (long)STR_ROW_VALUE) t = s_tr_value[1];
+        else if (id == (long)STR_INFO_LABEL) t = s_tr_label[2];
+        else if (id == (long)STR_INFO_VALUE) t = s_tr_value[2];
+        if (t) {
+            uint32_t n = 0;
+            while (t[n]) n++;
+            if (size) *size = n + 1u;
+            return t;
+        }
+    }
+    if (type == SET_STR_TYPE && s_teth_row_on) {
+        if (id == (long)SET_LABEL_ID) {
+            if (size) *size = sizeof SET_LABEL_TEXT;
+            return SET_LABEL_TEXT;
+        }
     }
     return ((getres_t)TRAMP(s_getres_tramp))(db, type, id, size);
 }
@@ -329,9 +510,16 @@ typedef int (*dtts_t)(void *self, void *out, unsigned size, int fmt, const void 
 static const struct { uint8_t s, mi, h, d, mo; uint16_t y; uint8_t w; } k_dt941 =
     { 0, 41, 9, 1, 1, 2026, 1 };
 
+static void hb_pwr_refresh(void);
+static void hb_tr_autostart(void);
+
 __attribute__((section(".text.hook"), used, noinline))
 static int hb_dtts_hook(void *self, void *out, unsigned size, int fmt, const void *dt)
 {
+    if (fmt == CLOCK_FMT_A || fmt == CLOCK_FMT_B) {
+        hb_pwr_refresh();               /* the bar's clock tick: let the tether icon follow */
+        hb_tr_autostart();              /* reconnect once per boot if left on */
+    }
     if (s_shared.statusbar_demo && (fmt == CLOCK_FMT_A || fmt == CLOCK_FMT_B))
         dt = &k_dt941;
     return ((dtts_t)TRAMP(s_dtts_tramp))(self, out, size, fmt, dt);
@@ -763,6 +951,10 @@ static void hb_surface_teardown(void)
     HB_APP_AUX_BLOCK = 0;
     s_surface_arena = 0;
     s_cur_app_id = 0;
+    /* Sockets belong to the app that opened them; the tethering link itself
+     * stays up for the next app. */
+    if (s_net_api)
+        s_net_api->close_all();
 }
 
 /* the view's exit-begin handler (its one arg identifies the incoming screen) — the
@@ -1722,6 +1914,560 @@ static int action_hook(void *self, const char *name, void *msg)
     return ((dispatch_t)HB_SILVER_HOME_DISPATCH_ORIG)(self, name, msg);
 }
 
+/* ---- Settings: Tethering row and native screen --------------------------------
+ * Two stock Settings classes are involved. Both talk to their table through a
+ * second (data source) interface at this+0xd0 whose slots 3 and 9 are thunks into
+ * the row-count and cell-style code, so those slots are patched.
+ *
+ *   root menu (two vtable copies, A and B): section 1 lists General..Photos; row 5
+ *     is a stock row shown only with a sports kit (flag at [self+0xf1]). Without
+ *     it we lend that style to a "Tethering" row.
+ *   General (G): 3 sections of 1, 3 and 2 rows, no value texts. Tapping our row
+ *     pushes General normally and takes its table over for that one instance. */
+#define SET_SLOT_NAME     0x0a8u
+#define SET_SLOT_RAW      0x188u
+#define SET_SLOT_ROWS     0x00cu                /* data source slot 3: row count */
+#define SET_SLOT_CELL     0x024u                /* data source slot 9: cell style */
+#define SET_DS_ADJ        0xd0u
+#define SET_RAW_ORIG      0x081c4505u
+#define SET_FLAG_OFF      0xf1u
+#define SET_ROWS_ORIG     0x084b56a1u           /* root: thunk -> 0x0824c828 */
+#define SET_CELL_ORIG     0x084b569bu           /* root: thunk -> 0x0824c7ac */
+#define SET_CELL_ID       0x0dad13b4u           /* root style +6 */
+#define SET_ROW_SECTION   0                    /* Bluetooth's group: row 1 is ours */
+#define SET_ROW_INDEX     1
+#define SET_CHOSEN_PREFIX "table.229449733.csid.229446580"   /* decimal of table / style */
+
+#define MUS_PRIMARY_A     0x087a3470u           /* Settings > Music class, vtable copy A */
+#define MUS_DS_A          0x087a3630u
+#define MUS_PRIMARY_B     0x087bd640u           /* copy B (derived, own dtor/msg) */
+#define MUS_DS_B          0x087bd804u
+#define MUS_NAME_ORIG     0x0820dd19u
+#define MUS_ROWS_ORIG     0x084b5629u           /* direct: 6 rows in section 0 */
+#define MUS_CELL_ORIG     0x084b561du           /* thunk -> 0x0820dd50 */
+#define MUS_SCREEN_ID     0x0dad0a33L           /* "SettingsMenus_Playback_Screen" */
+#define MUS_LAYOUT_ID     0x0dad093cL           /* "SettingsMenus_Playback_Default_Layout" */
+/* Music's own cell styles: a switch (bound to Playback.Shake), a row with a value
+ * and chevron, and a second value row. Their text comes from these Str ids. */
+#define ST_SWITCH         0x0dad13b8u
+#define ST_ROW            0x0dad13bau
+#define ST_INFO           0x0dad13bbu
+#define SHAKE_KEY         "Playback.Shake"
+#define STORE_VT          0x087ecf48u           /* settings store class vtable */
+#define STORE_SETB_ORIG   0x08453f9du           /* slot 0x3c: set bool (key, value) */
+#define STORE_GETB_ORIG   0x08453ae1u           /* slot 0x4c: get bool (key, &value) */
+#define STORE_SINGLETON   0x0841b3a0u
+
+typedef int      (*set_rows_t)(void *self, int a, int section);
+typedef uint32_t (*set_cell_t)(void *self, int a, const int *section_row);
+
+/* `ds` is the data source interface pointer: the controller is SET_DS_ADJ below it. */
+static int hb_set_row_active(void *ds)
+{
+    return !*((const uint8_t *)ds - SET_DS_ADJ + SET_FLAG_OFF);
+}
+
+
+static int hb_tr_is_ours(void *ds)
+{
+    void *inst = (char *)ds - SET_DS_ADJ;
+    if (s_tr_cntlr == inst)
+        return 1;
+    if (s_tr_push && !s_tr_cntlr) {
+        s_tr_cntlr = inst;            /* the first table built while we push is ours */
+        return 1;
+    }
+    return 0;
+}
+
+static int hb_is_mus_ds(uint32_t v) { return v == MUS_DS_A || v == MUS_DS_B; }
+static int hb_tr_cls(uint32_t vt) { return vt == MUS_PRIMARY_A ? 0 : vt == MUS_PRIMARY_B ? 1 : -1; }
+
+/* The screen, one section like stock Music:
+ *   0  [switch]  Tethering             real switch, bound to the store (below)
+ *   1  [row]     Phone      <name>     tap: next paired phone
+ *   2  [row]     Status     <state>
+ *   3  [row]     IP Address <ip>       only while online */
+static int s_tr_nphones;              /* paired phones (devices are phones-first) */
+static volatile uint8_t s_tr_up;      /* IP row is shown */
+static volatile uint8_t s_tr_want;    /* switch position shown */
+static uint8_t s_tr_grace;            /* ticks to leave the switch alone after a tap */
+static uint8_t s_tr_test_hold;        /* ticks to keep a finished test result on show */
+
+static int hb_tr_nrows(void) { return 3; }
+
+static char *hb_tr_put(char *d, const char *s, int max)
+{
+    int n = 0;
+    while (*s && n < max - 1) { *d++ = *s++; n++; }
+    *d = 0;
+    return d;
+}
+
+static void hb_tr_status(hb_net_status_t *st)
+{
+    if (s_net_api) s_net_api->get_status(st);
+    else for (uint32_t i = 0; i < sizeof *st; i++) ((char *)st)[i] = 0;
+}
+
+static void hb_tr_load(void)
+{
+    hb_net_status_t st;
+    int n = 0;
+    hb_tether_load_devices();
+    while (n < TR_MAX_PHONES && hb_tether_device(n) && hb_tether_device(n)->is_phone)
+        n++;
+    s_tr_nphones = n;
+    hb_tr_status(&st);
+    s_tr_up = st.state == HB_NET_UP && st.ip;
+    s_tr_want = st.state != HB_NET_OFF;
+    s_tr_grace = 0;
+}
+
+static void hb_tr_fill(int row)
+{
+    hb_net_status_t st;
+    char *l = s_tr_label[row], *v = s_tr_value[row];
+    for (int i = 0; i < TR_TEXT; i++) l[i] = v[i] = 0;
+    hb_tr_status(&st);
+    if (row == 0) {
+        hb_tr_put(l, "Tethering", TR_TEXT);
+    } else if (row == 1) {
+        const hb_tether_dev_t *d = s_tr_nphones ? hb_tether_device(hb_tether_selected()) : 0;
+        hb_tr_put(l, "Phone", TR_TEXT);
+        hb_tr_put(v, d ? d->name : "None paired", TR_TEXT);
+    } else {
+        if (st.state == HB_NET_UP && st.ip && hb_nettest_state() != HB_NETTEST_IDLE) {
+            hb_tr_put(l, "Internet", TR_TEXT);              /* tap the row to test */
+            hb_tr_put(v, hb_nettest_text(), TR_TEXT);
+        } else if (st.state == HB_NET_UP && st.ip) {
+            char ip[20];
+            hb_tr_put(l, "IP Address", TR_TEXT);
+            hb_tether_put_ip(ip, st.ip);
+            hb_tr_put(v, ip, TR_TEXT);
+        } else {
+            hb_tr_put(l, "Status", TR_TEXT);
+            hb_tr_put(v, st.state != HB_NET_OFF ? "Connecting"
+                       : st.last_error ? hb_tether_fail_text(st.last_error) : "Off", TR_TEXT);
+        }
+    }
+}
+
+static void hb_tr_fill_all(void)
+{
+    for (int k = 0; k < 3; k++) hb_tr_fill(k);
+}
+
+__attribute__((section(".text.hook"), used, noinline))
+static int set_rows_hook(void *self, int a, int section)
+{
+    if (hb_is_mus_ds(*(const uint32_t *)self)) {
+        if (hb_tr_is_ours(self))
+            return section == 0 ? hb_tr_nrows() : 0;
+        return ((set_rows_t)MUS_ROWS_ORIG)(self, a, section);
+    }
+    int n = ((set_rows_t)SET_ROWS_ORIG)(self, a, section);
+    if (section == SET_ROW_SECTION && hb_set_row_active(self))
+        n++;                            /* after Bluetooth, in its group */
+    return n;
+}
+
+__attribute__((section(".text.hook"), used, noinline))
+static uint32_t set_cell_hook(void *self, int a, const int *sr)
+{
+    if (hb_is_mus_ds(*(const uint32_t *)self)) {
+        if (sr && hb_tr_is_ours(self)) {
+            if (sr[0] != 0 || sr[1] < 0 || sr[1] >= hb_tr_nrows())
+                return 0;
+            hb_tr_fill_all();
+            return sr[1] == 0 ? ST_SWITCH : sr[1] == 1 ? ST_ROW : ST_INFO;
+        }
+        return ((set_cell_t)MUS_CELL_ORIG)(self, a, sr);
+    }
+    if (sr && sr[0] == SET_ROW_SECTION && sr[1] == SET_ROW_INDEX) {
+        /* The label request follows this call: serve ours only for our row. */
+        s_teth_row_on = (uint8_t)hb_set_row_active(self);
+        if (s_teth_row_on)
+            return SET_CELL_ID;
+    }
+    return ((set_cell_t)SET_CELL_ORIG)(self, a, sr);
+}
+
+static void hb_tr_timer_start(void *cntlr);
+static void hb_tr_timer_stop(void);
+static void hb_pwr_refresh(void);
+
+/* Open the native Tethering screen from the Settings controller `self`. */
+static void hb_open_tethering_screen(void *self)
+{
+    void *c;
+    (void)hb_net_get();                 /* load netd now, not while a table builds */
+    hb_tr_load();
+    s_tr_cntlr = 0;
+    s_tr_push = 1;
+    c = hb_silver_push_screen_id(self, MUS_SCREEN_ID, MUS_LAYOUT_ID);
+    s_tr_push = 0;
+    if (c && !s_tr_cntlr)
+        s_tr_cntlr = c;
+    if (s_tr_cntlr && hb_tr_cls(*(uint32_t *)s_tr_cntlr) >= 0) {   /* only our hosted class */
+        hb_tr_timer_stop();
+        hb_tr_timer_start(s_tr_cntlr);
+    }
+    hb_trace_log("TRSCREEN", (uint32_t)(uintptr_t)c, (uint32_t)(uintptr_t)s_tr_cntlr);
+}
+
+/* Reload our table now (the stock call: find the table view by id, cast, reload).
+ * The table id is the one the Music layout declares; try the shared one first. */
+static void hb_tr_reload(void)
+{
+    typedef void *(*mgr_t)(void);
+    typedef void *(*find_t)(void *mgr, uint32_t id, int a);
+    typedef void *(*cast_t)(void *p, const void *src, const void *dst, long hint);
+    void *mgr = ((mgr_t)(0x0841b40cu | 1u))();
+    void *view;
+    hb_tr_fill_all();
+    if (!mgr)
+        return;
+    view = ((find_t)(uintptr_t)(*(uint32_t *)(*(uint32_t *)mgr + 0xd8u)))(mgr, s_tr_table_id, 0);
+    if (view)
+        view = ((cast_t)(0x0842b300u | 1u))(view, (const void *)0x0878b078u,
+                                             (const void *)0x08787744u, -1);
+    if (view)
+        ((void (*)(void *))(0x08400596u | 1u))(view);
+    else
+        hb_trace_log("TRNOVIEW", s_tr_table_id, 0);
+}
+
+static void hb_tr_start_link(const hb_net_api_t *api)
+{
+    const hb_tether_dev_t *d = hb_tether_device(hb_tether_selected());
+    if (d)
+        api->start(d->addr);
+}
+
+/* ---- The switch. Music's switch cell reads and writes the settings store key
+ * Playback.Shake. While our screen is up the store answers that key from our own
+ * state and routes a write to netd; the real value is never changed (it is flipped
+ * and restored only to make the switch view re-read). */
+static uint32_t s_st_setb_orig = STORE_SETB_ORIG, s_st_getb_orig = STORE_GETB_ORIG;
+typedef int (*st_setb_t)(void *s, const char *k, int v);
+typedef int (*st_getb_t)(void *s, const char *k, uint8_t *o);
+
+static int hb_is_shake(const char *k)
+{
+    const char *m = SHAKE_KEY;
+    if ((uint32_t)(uintptr_t)k < 0x08000000u || (uint32_t)(uintptr_t)k >= 0x0a000000u)
+        return 0;
+    while (*m && *m == *k) { m++; k++; }
+    return *m == 0 && *k == 0;
+}
+
+static void hb_tr_flip_notify(void)
+{
+    void *s = ((void *(*)(void))(STORE_SINGLETON | 1u))();
+    uint8_t real = 0;
+    if (!s) return;
+    ((st_getb_t)(uintptr_t)s_st_getb_orig)(s, SHAKE_KEY, &real);
+    ((st_setb_t)(uintptr_t)s_st_setb_orig)(s, SHAKE_KEY, !real);
+    ((st_setb_t)(uintptr_t)s_st_setb_orig)(s, SHAKE_KEY, real);
+}
+
+static void hb_tr_switch(int on)
+{
+    const hb_net_api_t *api = hb_net_get();
+    hb_net_status_t st;
+    if (!api)
+        return;
+    api->get_status(&st);
+    if (on) {
+        if (st.state == HB_NET_OFF) hb_tr_start_link(api);
+    } else if (st.state != HB_NET_OFF) {
+        api->stop();
+    }
+    s_tr_want = on ? 1 : 0;
+    s_tr_grace = 3;
+    hb_tether_set_want_on(on);
+    hb_trace_log("TRSWITCH", (uint32_t)on, st.state);
+}
+
+/* Once per boot, a little after startup: if Tethering was left on, bring the link up
+ * without anyone opening Settings. netd waits for Bluetooth and retries on its own. */
+#define TR_AUTOSTART_MS   15000u
+static uint8_t s_tr_auto_done;
+
+static void hb_tr_autostart(void)
+{
+    const hb_net_api_t *api;
+    hb_net_status_t st;
+    if (s_tr_auto_done || hb_time_uptime_ms() < TR_AUTOSTART_MS)
+        return;
+    s_tr_auto_done = 1;
+    if (!hb_tether_want_on())
+        return;
+    api = hb_net_get();
+    if (!api)
+        return;
+    api->get_status(&st);
+    if (st.state == HB_NET_OFF) {
+        hb_tether_load_devices();
+        hb_tr_start_link(api);
+    }
+    hb_trace_log("TRAUTO  ", st.state, 0);
+}
+
+__attribute__((section(".text.hook"), used, noinline))
+static int st_getb_hook(void *s, const char *k, uint8_t *o)
+{
+    if (s_tr_cntlr && hb_is_shake(k)) {
+        if (o) *o = s_tr_want;
+        return 0;
+    }
+    return ((st_getb_t)(uintptr_t)s_st_getb_orig)(s, k, o);
+}
+
+__attribute__((section(".text.hook"), used, noinline))
+static int st_setb_hook(void *s, const char *k, int v)
+{
+    if (s_tr_cntlr && hb_is_shake(k)) {
+        hb_tr_switch(v != 0);
+        hb_tr_flip_notify();
+        return 0;
+    }
+    return ((st_setb_t)(uintptr_t)s_st_setb_orig)(s, k, v);
+}
+
+static void hb_store_install(void)
+{
+    volatile uint32_t *vt = (volatile uint32_t *)(uintptr_t)STORE_VT;
+    uint32_t sets = vt[0x3c / 4u], gets = vt[0x4c / 4u];
+    uint32_t hs = ((uint32_t)(uintptr_t)&st_setb_hook) | 1u, hg = ((uint32_t)(uintptr_t)&st_getb_hook) | 1u;
+    if ((sets != STORE_SETB_ORIG && sets != hs) || (gets != STORE_GETB_ORIG && gets != hg)) {
+        hb_trace_log("STOREBAD", sets, gets);
+        return;
+    }
+    s_st_setb_orig = STORE_SETB_ORIG;
+    s_st_getb_orig = STORE_GETB_ORIG;
+    hb_silver_uitask_hook(STORE_VT, 0x3c, (void *)&st_setb_hook);
+    hb_silver_uitask_hook(STORE_VT, 0x4c, (void *)&st_getb_hook);
+    hb_trace_log("STOREOK ", sets, gets);
+}
+
+/* The IP / Status row was tapped while online: check that the internet is reachable.
+ * The test never blocks (see hb_nettest.h); the tick below advances it. */
+static void hb_tr_run_test(void)
+{
+    const hb_net_api_t *api = hb_net_get();
+    if (!api || hb_nettest_state() == HB_NETTEST_RUNNING)
+        return;
+    hb_nettest_cancel();
+    if (hb_nettest_start(api) == 0) {
+        s_tr_test_hold = 0;
+        hb_tr_reload();
+    }
+    hb_trace_log("TRTEST  ", (uint32_t)hb_nettest_state(), 0);
+}
+
+/* The phone row was tapped: next paired phone (reconnects if the link is on). */
+static void hb_tr_next_phone(void)
+{
+    const hb_net_api_t *api = hb_net_get();
+    hb_net_status_t st;
+    int idx;
+    if (!api || s_tr_nphones < 2)
+        return;
+    api->get_status(&st);
+    idx = (hb_tether_selected() + 1) % s_tr_nphones;
+    hb_tether_select(idx);
+    if (st.state != HB_NET_OFF) {
+        api->stop();
+        hb_tr_start_link(api);
+        s_tr_grace = 3;
+    }
+    hb_tr_reload();
+}
+
+/* ---- Live refresh: a repeating OS timer bound to our controller. Its message
+ * arrives in the controller's own message handler (+0x40) on the UI task, where the
+ * table reloads whenever the shown state changed and the switch follows netd. */
+static uint8_t  s_tr_timer[128] __attribute__((aligned(8)));
+static uint32_t s_tr_timer_live;
+static uint32_t s_tr_sig;
+#define TR_TIMER_MAGIC    0x54525452u
+#define TR_TIMER_MS       1000u
+static uint32_t s_tr_msg_orig[2];
+
+static uint32_t hb_tr_signature(void)
+{
+    hb_net_status_t st;
+    if (!s_net_api) return 0;
+    s_net_api->get_status(&st);
+    return st.state * 0x9e3779b1u ^ st.ip ^ (st.last_error << 24) ^
+           ((uint32_t)hb_tether_selected() << 16) ^ (uint32_t)s_tr_nphones ^
+           ((uint32_t)hb_nettest_state() << 28);
+}
+
+static void hb_tr_timer_start(void *cntlr)
+{
+    uint32_t i;
+    for (i = 0; i < sizeof s_tr_timer; i++) s_tr_timer[i] = 0;
+    ((timer_ctor_t)(A_TIMER_CTOR | 1u))(s_tr_timer, cntlr, 0, 0);
+    ((timer_set_t)(A_TIMER_SET | 1u))(s_tr_timer, (long long)TR_TIMER_MS);
+    ((timer1_t)(A_TIMER_START | 1u))(s_tr_timer);
+    s_tr_timer_live = TR_TIMER_MAGIC;
+    s_tr_sig = hb_tr_signature();
+    hb_trace_log("TRTIMER ", (uint32_t)(uintptr_t)cntlr, TR_TIMER_MS);
+}
+
+static void hb_tr_timer_stop(void)
+{
+    if (s_tr_timer_live == TR_TIMER_MAGIC) {
+        s_tr_timer_live = 0;
+        ((timer1_t)(A_TIMER_STOP | 1u))(s_tr_timer);
+        ((timer1_t)(A_TIMER_DESTROY | 1u))(s_tr_timer);
+    }
+}
+
+static void hb_tr_tick(void)
+{
+    hb_net_status_t st;
+    uint32_t sig;
+    hb_tr_status(&st);
+    if (hb_nettest_state() != HB_NETTEST_IDLE) {
+        if (st.state != HB_NET_UP) {
+            hb_nettest_cancel();                    /* the link went away mid-test */
+        } else if (hb_nettest_state() == HB_NETTEST_RUNNING) {
+            if (hb_nettest_step() != HB_NETTEST_RUNNING) {
+                s_tr_test_hold = 8;                  /* show the result for a while */
+            }
+        } else if (s_tr_test_hold && --s_tr_test_hold == 0) {
+            hb_nettest_cancel();                    /* back to the IP address */
+        }
+    }
+    sig = hb_tr_signature();
+    if (s_tr_grace) {
+        s_tr_grace--;
+    } else if ((st.state != HB_NET_OFF) != (s_tr_want != 0)) {
+        s_tr_want = st.state != HB_NET_OFF;       /* netd changed on its own */
+        hb_tr_flip_notify();
+    }
+    if (sig != s_tr_sig) {
+        s_tr_sig = sig;
+        s_tr_up = st.state == HB_NET_UP && st.ip;
+        hb_tr_reload();
+    }
+    hb_pwr_refresh();                    /* status-bar icon follows the link */
+}
+
+__attribute__((section(".text.hook"), used, noinline))
+static int tr_msg_hook(void *self, void *msg)
+{
+    if (msg && *(uint32_t *)((char *)msg + MSG_FTYPE_OFF) == CLTIMERMSG &&
+        self && self == s_tr_cntlr && s_tr_timer_live == TR_TIMER_MAGIC) {
+        hb_tr_tick();
+        /* A running test steps every 250 ms (a TLS handshake is several round trips). */
+        ((timer_set_t)(A_TIMER_SET | 1u))(s_tr_timer,
+            (long long)(hb_nettest_state() == HB_NETTEST_RUNNING ? 250u : TR_TIMER_MS));
+        ((timer1_t)(A_TIMER_START | 1u))(s_tr_timer);       /* repeat */
+        return 1;
+    }
+    {
+        int c = self ? hb_tr_cls(*(uint32_t *)self) : -1;
+        return c >= 0 && s_tr_msg_orig[c] ? ((msg_fn_t)(uintptr_t)s_tr_msg_orig[c])(self, msg) : 0;
+    }
+}
+
+__attribute__((section(".text.hook"), used, noinline))
+static int set_raw_hook(void *self, void *msg)
+{
+    char ev[96];
+    int r;
+    if (self && self == s_tr_cntlr) {
+        /* Our screen: "table.<id>.csid.<style>.chosen" names the tapped style. The
+         * switch row toggles through the store, not through this event. */
+        r = hb_silver_rawmsg(self, msg, "table.", ".chosen", ev, sizeof ev);
+        if (r == HB_SILVER_RAWMSG_CLAIMED) {
+            uint32_t v = 0, t = 0;
+            const char *q = ev;
+            if (q[0] == 't' && q[5] == '.')
+                for (const char *d = q + 6; *d >= '0' && *d <= '9'; d++)
+                    t = t * 10u + (uint32_t)(*d - '0');
+            if (t) s_tr_table_id = t;
+            while (*q && !(q[0] == '.' && q[1] == 'c' && q[2] == 's' && q[3] == 'i' &&
+                           q[4] == 'd' && q[5] == '.'))
+                q++;
+            if (*q)
+                for (q += 6; *q >= '0' && *q <= '9'; q++)
+                    v = v * 10u + (uint32_t)(*q - '0');
+            hb_trace_log("TRCHOSE ", v, t);
+            if (v == ST_ROW)
+                hb_tr_next_phone();
+            else if (v == ST_INFO)
+                hb_tr_run_test();
+            return 1;
+        }
+        return r;
+    }
+    r = hb_silver_rawmsg(self, msg, SET_CHOSEN_PREFIX, ".chosen", ev, sizeof ev);
+    if (r == HB_SILVER_RAWMSG_CLAIMED) {
+        hb_trace_log("SETTAP  ", 0, 0);
+        hb_open_tethering_screen(self);
+        return 1;
+    }
+    return r;
+}
+
+/* Our instance is going away: forget it before its memory is reused. */
+static uint32_t s_tr_dtor_orig[2][2];     /* [class copy][complete, deleting] */
+
+static void *hb_tr_dtor(void *self, int which)
+{
+    int c = hb_tr_cls(*(uint32_t *)self);
+    if (self == s_tr_cntlr) {
+        hb_tr_timer_stop();
+        hb_nettest_cancel();                 /* the test's sockets are ours: close them */
+        s_tr_cntlr = 0;
+        hb_trace_log("TRGONE  ", (uint32_t)(uintptr_t)self, 0);
+    }
+    return c >= 0 && s_tr_dtor_orig[c][which]
+               ? ((void *(*)(void *))(uintptr_t)s_tr_dtor_orig[c][which])(self) : self;
+}
+
+__attribute__((section(".text.hook"), used, noinline))
+static void *set_dtor0_hook(void *self) { return hb_tr_dtor(self, 0); }
+__attribute__((section(".text.hook"), used, noinline))
+static void *set_dtor1_hook(void *self) { return hb_tr_dtor(self, 1); }
+
+/* One class: verify every slot still holds the stock method (or our hook, on a
+ * re-deploy) before touching it. `host` 1/2 = Music copy A/B, which also gets the
+ * dtor and message hooks. Returns 1 when patched. */
+static int hb_patch_settings_class(uint32_t primary, uint32_t dsv, uint32_t name_orig,
+                                   uint32_t rows_orig, uint32_t cell_orig, int host)
+{
+    volatile uint32_t *vt = (volatile uint32_t *)(uintptr_t)primary;
+    volatile uint32_t *ds = (volatile uint32_t *)(uintptr_t)dsv;
+    uint32_t name = vt[SET_SLOT_NAME / 4u], raw = vt[SET_SLOT_RAW / 4u];
+    uint32_t rows = ds[SET_SLOT_ROWS / 4u], cell = ds[SET_SLOT_CELL / 4u];
+    int ours = rows == (((uint32_t)(uintptr_t)&set_rows_hook) | 1u);
+    if (name != name_orig ||
+        (!ours && (raw != SET_RAW_ORIG || rows != rows_orig || cell != cell_orig))) {
+        hb_trace_log("SETROWNO", primary, rows);
+        return 0;
+    }
+    hb_silver_uitask_hook(primary, SET_SLOT_RAW,  (void *)&set_raw_hook);
+    hb_silver_uitask_hook(dsv,     SET_SLOT_ROWS, (void *)&set_rows_hook);
+    hb_silver_uitask_hook(dsv,     SET_SLOT_CELL, (void *)&set_cell_hook);
+    if (host) {
+        int c = host - 1;
+        uint32_t p0 = hb_silver_uitask_hook(primary, 0x00u, (void *)&set_dtor0_hook);
+        uint32_t p1 = hb_silver_uitask_hook(primary, 0x04u, (void *)&set_dtor1_hook);
+        uint32_t pm = hb_silver_uitask_hook(primary, MSG_SLOT_OFF, (void *)&tr_msg_hook);
+        if (pm != (((uint32_t)(uintptr_t)&tr_msg_hook) | 1u)) s_tr_msg_orig[c] = pm;
+        if (p0 != (((uint32_t)(uintptr_t)&set_dtor0_hook) | 1u)) s_tr_dtor_orig[c][0] = p0;
+        if (p1 != (((uint32_t)(uintptr_t)&set_dtor1_hook) | 1u)) s_tr_dtor_orig[c][1] = p1;
+    }
+    return 1;
+}
+
 /* ---- Status-bar icons (hb_statusicon.h) -------------------------------------
  * Apps register small 8-bit masks; the resident paints them into the status bar next
  * to the stock icons (Bluetooth etc.), styled like the stock glyphs of that bar.
@@ -2078,6 +2824,45 @@ static void pwr_draw_hook(void *view)
         hb_pwr_hook_title(bar);
 }
 
+static int s_sb_tether = -1;
+
+/* The tether glyph (16 x 12): a dot and three arcs opening upwards, ~1.4 px strokes,
+ * anti-aliased with 4x4 supersampling in eighth-pixel units. */
+static int hb_ico_cover(int x, int y)
+{
+    const int cx = 64, cy = 80;
+    int n = 0;
+    for (int sy = 0; sy < 4; sy++)
+        for (int sx = 0; sx < 4; sx++) {
+            int dx = x * 8 + sx * 2 + 1 - cx, dy = cy - (y * 8 + sy * 2 + 1);
+            int ax = dx < 0 ? -dx : dx, d2 = dx * dx + dy * dy;
+            if (d2 <= 12 * 12) { n++; continue; }                    /* dot, r 1.5 */
+            if (dy <= 0 || ax > dy) continue;                        /* 45-degree cone */
+            if ((d2 >= 23 * 23 && d2 <= 34 * 34) ||
+                (d2 >= 47 * 47 && d2 <= 58 * 58) ||
+                (d2 >= 70 * 70 && d2 <= 81 * 81))
+                n++;
+        }
+    return n;
+}
+
+static void hb_sb_install(void)
+{
+    static uint8_t tm[16 * 12];
+    for (int y = 0; y < 12; y++)
+        for (int x = 0; x < 16; x++)
+            tm[y * 16 + x] = (uint8_t)(hb_ico_cover(x, y) * 255 / 16);
+    s_sb_tether = sb_add(tm, 16, 12);
+}
+
+static int hb_pwr_wanted(void)
+{
+    hb_net_status_t st;
+    if (!s_net_api) return 0;
+    s_net_api->get_status(&st);
+    return st.state == HB_NET_UP;
+}
+
 /* Redraw every hooked bar (UI task): an icon appeared, disappeared or changed. */
 static void hb_sb_repaint(void)
 {
@@ -2116,7 +2901,33 @@ static void hb_install_status_icons(void)
     hb_silver_uitask_hook(PWR_VT, 0x00, (void *)&pwr_dtor0_hook);
     hb_silver_uitask_hook(PWR_VT, 0x04, (void *)&pwr_dtor1_hook);
     hb_silver_uitask_hook(PWR_VT, 0xbc, (void *)&pwr_draw_hook);
+    hb_sb_install();
     hb_trace_log("SBICONOK", d, d0);
+}
+
+/* The tether icon follows the link (UI task). */
+static void hb_pwr_refresh(void)
+{
+    if (s_sb_tether >= 0)
+        sb_set_visible(s_sb_tether, hb_pwr_wanted());
+}
+
+static void hb_install_settings_row(void)
+{
+    uint32_t ok = 0;
+    s_teth_row_on = 0;
+    /* The root menu exists as two classes with identical overrides (two vtable
+     * copies); either may be instantiated. Same for Music. */
+    ok |= (uint32_t)hb_patch_settings_class(0x087aa53cu, 0x087aa6f0u, 0x0824c775u,
+                                            SET_ROWS_ORIG, SET_CELL_ORIG, 0);
+    ok |= (uint32_t)hb_patch_settings_class(0x087bf0d0u, 0x087bf288u, 0x0824c775u,
+                                            SET_ROWS_ORIG, SET_CELL_ORIG, 0) << 1;
+    ok |= (uint32_t)hb_patch_settings_class(MUS_PRIMARY_A, MUS_DS_A, MUS_NAME_ORIG,
+                                            MUS_ROWS_ORIG, MUS_CELL_ORIG, 1) << 2;
+    ok |= (uint32_t)hb_patch_settings_class(MUS_PRIMARY_B, MUS_DS_B, MUS_NAME_ORIG,
+                                            MUS_ROWS_ORIG, MUS_CELL_ORIG, 2) << 3;
+    hb_trace_log("SETROW  ", ok, 0);
+    hb_store_install();
 }
 
 /* Entry, called once per boot by the heap bootstrap after it has loaded,
@@ -2139,6 +2950,8 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
     s_shared.version = HB_SHARED_VERSION;
     s_shared.trace   = hb_trace_log;
     s_shared.screenshot_mode = 1;      /* default Screenshot; the app sets mode 0/1/2 */
+    s_shared.net.get   = hb_net_get;
+    s_shared.net.magic = HB_NET_SLOT_MAGIC;
     s_shared.statusicon.get   = hb_statusicon_get;
     s_shared.statusicon.magic = HB_STATUSICON_SLOT_MAGIC;
     hb_shared = &s_shared;
@@ -2190,6 +3003,7 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
     hb_trace_log("ARMED   ", p1, p2);
     hb_trace_log("ARMEDCML", p3, 0);
     hb_install_status_icons();
+    hb_install_settings_row();
 
 #if HB_REC_INTERCEPT
     hb_rec_install();
