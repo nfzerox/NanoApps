@@ -75,6 +75,13 @@ def _run(cmd):
 LVGL_REPO = "https://github.com/lvgl/lvgl.git"
 LVGL_PIN = "829c7a22191e5dc0aceba71c54c09f42c08e3ac5"
 
+# netd (system/netd) is built from two stock upstream trees, fetched the same way
+# as LVGL: lwIP for TCP/IP and Mbed TLS for TLS.
+LWIP_REPO = "https://github.com/lwip-tcpip/lwip.git"
+LWIP_PIN = "77dcd25a72509eb83f72b033d219b1d40cd8eb95"     # STABLE-2_2_1_RELEASE
+MBEDTLS_REPO = "https://github.com/Mbed-TLS/mbedtls.git"
+MBEDTLS_PIN = "v3.6.8"
+
 # Font Awesome Free (desktop) supplies the icon glyphs build_apps.py renders the
 # home-screen icons from. It's large + gitignored, so fetch it on demand.
 FA_VERSION = "7.2.0"
@@ -245,6 +252,39 @@ def setup_lvgl(check_only=False):
     return lvgl.joinpath(".git").exists()
 
 
+def _setup_pinned(path, repo, pin, label, check_only=False):
+    """Shallow checkout of `repo` at `pin` (a commit or a tag) in `path`."""
+    if (path / ".git").exists():
+        cur = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"],
+                             capture_output=True, text=True).stdout.strip()
+        want = subprocess.run(["git", "-C", str(path), "rev-parse", pin + "^{commit}"],
+                              capture_output=True, text=True).stdout.strip()
+        if cur and cur == want:
+            print(f"  {label:<22} ok (pinned {pin[:12]})")
+            return True
+        print(f"  {label:<22} present but not at {pin[:12]}")
+        if check_only:
+            return False
+    else:
+        print(f"  {label:<22} MISSING")
+        if check_only:
+            return False
+        path.mkdir(parents=True, exist_ok=True)
+        _run(["git", "init", "-q", str(path)])
+        _run(["git", "-C", str(path), "remote", "add", "origin", repo])
+    ref = f"refs/tags/{pin}:refs/tags/{pin}" if not re.fullmatch(r"[0-9a-f]{40}", pin) else pin
+    _run(["git", "-C", str(path), "fetch", "--depth", "1", "origin", ref])
+    _run(["git", "-C", str(path), "checkout", "-q", "-f", pin])
+    return (path / ".git").exists()
+
+
+def setup_netd_deps(check_only=False):
+    """lwIP and Mbed TLS for netd, next to the repo like lvgl/."""
+    ok = _setup_pinned(ROOT / "lwip", LWIP_REPO, LWIP_PIN, "lwip/", check_only)
+    return _setup_pinned(ROOT / "tls/mbedtls", MBEDTLS_REPO, MBEDTLS_PIN, "tls/mbedtls/",
+                         check_only) and ok
+
+
 # The icon builder pulls glyphs through ipodhax (vendored Python; its only
 # third-party need is Pillow) and compiles the screen DB with silverutil (a Rust
 # cargo project, pure-Rust deps), so the full build set is: ARM gcc + make + git +
@@ -317,6 +357,7 @@ def ensure_build_deps():
                      lambda: _py_install("pyelftools", elf_distro)))
     if not have_lvgl:
         plan.append(("LVGL (pinned checkout)", "git clone (stock upstream @ pin)", lambda: setup_lvgl()))
+        plan.append(("lwIP + Mbed TLS (pinned)", "git clone (stock upstream @ pin)", lambda: setup_netd_deps()))
     if not have_fa:
         plan.append((f"Font Awesome {FA_VERSION}", "download (desktop zip)", lambda: setup_fontawesome()))
 
@@ -1045,6 +1086,12 @@ def _install_disk(tr, src, data, data_force):
         count, backup = install_app_files(Path(src) / "Apps", mount,
             ROOT / "build/install-backups", getattr(tr, "install_resident", None),
             retired=("hb.nanobtfix",))
+        netd = getattr(tr, "install_netd", None)
+        if netd:
+            library = mount / "Library"
+            library.mkdir(exist_ok=True)
+            shutil.copyfile(netd, library / "netd.hbapp.tmp")
+            os.replace(library / "netd.hbapp.tmp", library / "netd.hbapp")
         if data or data_force:
             for source in (ROOT / "data").rglob("*"):
                 target = mount / "Data" / source.relative_to(ROOT / "data")
@@ -1082,6 +1129,13 @@ def _deploy_apps(tr, names, data, data_force, resident_only, untethered):
         subprocess.run([sys.executable, str(ROOT / "tools/wrap_resident_slot.py"),
                         str(ROOT / "system/silver_resident/build/silver_resident.hbapp"), str(slot)], check=True)
         resident = slot
+        # netd ships with the resident: /Library/netd.hbapp, loaded on first use.
+        setup_netd_deps()
+        subprocess.run(["make", "-s", "-C", str(ROOT / "system/netd")], check=True)
+        netd = ROOT / "build/firmware/Library/netd.hbapp"
+        subprocess.run([sys.executable, str(ROOT / "tools/wrap_resident_slot.py"),
+                        str(ROOT / "system/netd/build/netd.hbapp"), str(netd)], check=True)
+        tr.install_netd = netd
     if not resident_only:
         for name in names or _app_dirs():
             subprocess.run(["make", "-s", "-C", str(ROOT / resolve_target(name))], check=True)
@@ -1210,6 +1264,10 @@ def cmd_bootstrap(args, tr):
     print("\n[lvgl] stock upstream checkout")
     if not setup_lvgl(check_only=check_only):
         missing.append("lvgl/")
+
+    print("\n[netd] lwIP + Mbed TLS checkouts")
+    if not setup_netd_deps(check_only=check_only):
+        missing.append("lwip/, tls/mbedtls/")
 
     print("\n[fontawesome] icon glyph set (for home icons)")
     if not setup_fontawesome(check_only=check_only):
