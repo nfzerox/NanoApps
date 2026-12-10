@@ -107,6 +107,19 @@ static void send_sabm(rfc_t *r, uint8_t dlci, uint32_t now)
     sent(r, emit(r, addr_cmd(dlci), CTL_SABM | CTL_PF, 0, 0, -1), now);
 }
 
+static void send_pn(rfc_t *r, uint32_t now);
+
+/* The multiplexer we assumed open isn't: open it, then PN as usual. */
+static void reopen_mux(rfc_t *r, uint32_t now)
+{
+    r->mux_assumed = 0;
+    r->mux_up = 0;
+    r->state = RFC_MUX_SABM;
+    r->retries = 0;
+    r->later = 0;
+    send_sabm(r, 0, now);
+}
+
 static void send_pn(rfc_t *r, uint32_t now)
 {
     uint8_t v[8];
@@ -136,7 +149,7 @@ void rfc_init(rfc_t *r, rfc_send_fn send, rfc_data_fn on_data, void *ctx)
     r->ctx = ctx;
 }
 
-int rfc_start(rfc_t *r, uint8_t server_channel, uint32_t now_ms)
+int rfc_start(rfc_t *r, uint8_t server_channel, int mux_up, uint32_t now_ms)
 {
     if (server_channel < 1 || server_channel > 30) return -1;
     r->server_channel = server_channel;
@@ -152,7 +165,14 @@ int rfc_start(rfc_t *r, uint8_t server_channel, uint32_t now_ms)
     r->msc_sent = r->msc_got = 0;
     r->later = 0;
     r->later_count = 0;
-    send_sabm(r, 0, now_ms);
+    r->mux_up = mux_up ? 1u : 0u;
+    r->mux_assumed = r->mux_up;
+    if (r->mux_up) {
+        r->state = RFC_PN;
+        send_pn(r, now_ms);
+    } else {
+        send_sabm(r, 0, now_ms);
+    }
     return r->state == RFC_FAILED ? -1 : 0;
 }
 
@@ -195,6 +215,7 @@ static void on_mcc(rfc_t *r, const uint8_t *p, unsigned len, uint32_t now)
             else resp[7] = 0;
             send_mcc(r, MCC_PN, 0, resp, 8);
         } else if (r->state == RFC_PN && (v[0] & 0x3fu) == r->dlci) {
+            r->mux_assumed = 0;         /* the multiplexer answered: it is open */
             r->cfc = (v[1] & 0xf0u) == 0xe0u;
             unsigned n1 = (unsigned)v[4] | ((unsigned)v[5] << 8);
             if (n1 < 23u) n1 = 23u;     /* RFCOMM minimum */
@@ -273,6 +294,7 @@ void rfc_on_l2cap_data(rfc_t *r, const uint8_t *p, unsigned len, uint32_t now)
     switch (base) {
     case CTL_UA:
         if (r->state == RFC_MUX_SABM && dlci == 0) {
+            r->mux_up = 1;
             r->state = RFC_PN;
             r->retries = 0;
             send_pn(r, now);
@@ -283,11 +305,13 @@ void rfc_on_l2cap_data(rfc_t *r, const uint8_t *p, unsigned len, uint32_t now)
         }
         break;
     case CTL_DM:
-        if (dlci == 0) fail(r, RFC_ERR_MUX_REFUSED);
+        if (dlci == 0 && r->mux_assumed) { reopen_mux(r, now); break; }
+        if (dlci == 0) { r->mux_up = 0; fail(r, RFC_ERR_MUX_REFUSED); }
         else if (dlci == r->dlci) fail(r, RFC_ERR_DLC_REFUSED);
         break;
     case CTL_DISC:
         emit(r, addr_resp(dlci), CTL_UA | CTL_PF, 0, 0, -1);
+        if (dlci == 0) r->mux_up = 0;
         if (dlci == 0 || dlci == r->dlci) fail(r, RFC_ERR_REMOTE_CLOSED);
         break;
     case CTL_SABM:
@@ -323,6 +347,7 @@ void rfc_tick(rfc_t *r, uint32_t now)
     } else {
         if ((uint32_t)(now - r->t_sent) < CMD_TIMEOUT_MS) return;
         r->retries++;
+        if (r->mux_assumed && r->state == RFC_PN) { reopen_mux(r, now); return; }   /* no answer on the old multiplexer */
     }
     if (r->retries > CMD_RETRIES) {
         fail(r, r->state == RFC_MUX_SABM ? RFC_ERR_MUX_TIMEOUT :
@@ -369,5 +394,14 @@ void rfc_close(rfc_t *r)
         emit(r, addr_cmd(r->dlci), CTL_DISC | CTL_PF, 0, 0, -1);
     if (r->state != RFC_IDLE && r->state != RFC_FAILED)
         emit(r, addr_cmd(0), CTL_DISC | CTL_PF, 0, 0, -1);
+    r->state = RFC_IDLE;
+    r->mux_up = 0;
+}
+
+void rfc_close_dlc(rfc_t *r)
+{
+    if (r->state == RFC_OPEN || r->state == RFC_DLC_SABM)
+        emit(r, addr_cmd(r->dlci), CTL_DISC | CTL_PF, 0, 0, -1);
+    if (r->state == RFC_MUX_SABM || r->mux_assumed) r->mux_up = 0;   /* never confirmed */
     r->state = RFC_IDLE;
 }

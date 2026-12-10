@@ -22,7 +22,8 @@
  * Rules:
  *   - Call from the UI task (an LVGL frame callback), never from a touch handler.
  *   - poll() while you use the link: the resident's own dispatch is quiet while an app is in front.
- *     A link with no API call for HB_BT_LEASE_MS is closed: that is how it ends when your app exits.
+ *     A link with no API call for HB_BT_LEASE_MS is closed (at the latest on the next API call, by any
+ *     app): that is how it ends when your app exits.
  *   - One link at a time, system wide, to the device currently connected for audio.
  *   - The resident owns every buffer and callback the firmware keeps: apps are unloaded on exit.
  *
@@ -101,7 +102,7 @@ typedef struct {
      * status(). Opening the same services while open or connecting keeps that link. Returns 0
      * or HB_BT_E_*. */
     int (*open)(const hb_bt_service_t *services, int count);
-    /* Close the link (RFCOMM DISC). */
+    /* Close the link (RFCOMM DISC on the data channel; the multiplexer stays up for the next open). */
     void (*close)(void);
     void (*status)(hb_bt_status_t *st);
     /* Queue one message (1..HB_BT_MAX_WRITE bytes). 0, or HB_BT_E_NOT_OPEN / _FULL / _TOO_BIG. */

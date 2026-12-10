@@ -63,6 +63,8 @@ typedef struct {
     uint8_t later;            /* the pending command could not be sent yet */
     uint8_t later_count;
     int last_send_rc;
+    uint8_t mux_up;           /* the multiplexer is open (as far as we know) */
+    uint8_t mux_assumed;      /* started on a multiplexer left open by an earlier session, unconfirmed */
 
     /* diagnostics */
     unsigned rx_frames, rx_bad_fcs, rx_bytes, tx_frames, tx_bytes;
@@ -77,13 +79,19 @@ typedef struct {
 
 void rfc_init(rfc_t *r, rfc_send_fn send, rfc_data_fn on_data, void *ctx);
 /* Start the session towards server_channel. Call once the L2CAP channel is open. */
-int rfc_start(rfc_t *r, uint8_t server_channel, uint32_t now_ms);
+/* mux_up: the multiplexer from an earlier session on this L2CAP channel is still open; go straight
+ * to PN. If the peer refuses that (DM on DLCI 0) or doesn't answer, open the multiplexer first. */
+int rfc_start(rfc_t *r, uint8_t server_channel, int mux_up, uint32_t now_ms);
 /* One received L2CAP payload (= one RFCOMM frame). */
 void rfc_on_l2cap_data(rfc_t *r, const uint8_t *p, unsigned len, uint32_t now_ms);
 /* Timeouts and retransmission of the open sequence. */
 void rfc_tick(rfc_t *r, uint32_t now_ms);
 /* Close the data channel and the multiplexer (DISC, no wait for UA); back to RFC_IDLE. */
 void rfc_close(rfc_t *r);
+/* Close only the data channel (DISC, no wait for UA); back to RFC_IDLE, mux_up kept. Some devices
+ * (Soundcore P40i) refuse a new multiplexer on an L2CAP channel whose multiplexer was closed, and
+ * the nano can't close the L2CAP channel, so the next session reuses this multiplexer instead. */
+void rfc_close_dlc(rfc_t *r);
 /* Send bytes on the data channel. Returns bytes accepted (0 if not open or out of credits). */
 unsigned rfc_write(rfc_t *r, const uint8_t *data, unsigned len);
 /* Whether rfc_write() can take a frame right now. */

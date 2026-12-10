@@ -60,7 +60,10 @@ typedef struct {
     uint8_t sdp_req[48];
     unsigned sdp_req_len;
     uint8_t sdp_sent;
+    uint8_t sdp_tries;          /* resends of the current request */
     int channel;                /* RFCOMM server channel, -1 unknown */
+    uint8_t mux_up;             /* our RFCOMM L2CAP channel still carries our open multiplexer */
+    uint8_t l2_open_issued;     /* RFC_OPEN: we asked the firmware for a new RFCOMM L2CAP channel */
     int match;                  /* index into svc, -1 unknown */
 
     rfc_t rfc;
@@ -73,14 +76,14 @@ typedef struct {
     uint32_t rx_r, rx_w;
 
     /* diagnostics */
-    uint32_t rx_bytes, tx_bytes, rx_dropped, l2_writes, l2_not_ready;
+    uint32_t rx_bytes, tx_bytes, rx_dropped, l2_writes, l2_not_ready, sdp_resends;
 } bt_link_t;
 
 void bt_link_init(bt_link_t *s, const bt_l2_t *l2);
 /* Begin connecting to the first of svc[0..n) the device offers (no-op unless idle or failed).
  * channel > 0: skip SDP and use it (a channel found earlier for the same device and services). */
 void bt_link_open(bt_link_t *s, const hb_bt_service_t *svc, unsigned n, int channel, int match, uint32_t now);
-/* Close the RFCOMM channel and forget the session; back to idle. */
+/* Close the RFCOMM data channel (the multiplexer stays open for the next session); back to idle. */
 void bt_link_close(bt_link_t *s);
 /* Fail with err (e.g. HB_BT_ERR_NO_DEVICE when the device went away). */
 void bt_link_fail(bt_link_t *s, uint8_t err, int detail, uint32_t now);

@@ -31,6 +31,12 @@ typedef struct {
     int open_delay;         /* polls before an opened channel becomes usable */
     int not_ready_writes;   /* like the firmware: "open" at once, but the first writes answer 0x194 */
     int nr_left[4];
+    int drop_after_disc;    /* polls after a DISC until the device drops the RFCOMM L2CAP channel (0: keeps it) */
+    int drop_in;
+    int mux_was_closed;     /* like the P40i: once the multiplexer closed, no new one on this L2CAP channel */
+    int mux_sabms;
+    int lose_sdp;           /* ignore this many SDP requests */
+    unsigned sdp_requests;
 
     /* L2CAP */
     int ch_state[4];        /* by psm (1, 3) */
@@ -128,7 +134,11 @@ static void hs_rfcomm_rx(const uint8_t *p, unsigned n)
     const uint8_t *info = p + hdr + credit;
 
     if (base == 0x2f) {                                        /* SABM */
-        if (dlci == 0) { H.mux_open = 1; hs_frame(0, 1, 0x73, 0, 0, -1); return; }
+        if (dlci == 0) {
+            H.mux_sabms++;
+            if (H.mux_was_closed) { hs_frame(0, 1, 0x1f, 0, 0, -1); return; }       /* DM */
+            H.mux_open = 1; hs_frame(0, 1, 0x73, 0, 0, -1); return;
+        }
         if (!H.mux_open) { printf("SABM before mux\n"); failures++; return; }
         if (H.refuse_dlc) { hs_frame(dlci, 1, 0x1f, 0, 0, -1); return; }
         H.dlci = dlci;
@@ -139,12 +149,14 @@ static void hs_rfcomm_rx(const uint8_t *p, unsigned n)
         return;
     }
     if (base == 0x43) {                                        /* DISC */
-        if (dlci == 0) H.mux_open = H.dlc_open = 0;
+        if (dlci == 0) { H.mux_open = H.dlc_open = 0; H.mux_was_closed = 1; }
         else if (dlci == H.dlci) H.dlc_open = 0;
+        H.drop_in = H.drop_after_disc;
         hs_frame(dlci, 1, 0x73, 0, 0, -1);
         return;
     }
     if (base != 0xef) return;
+    if (dlci == 0 && !H.mux_open) { hs_frame(0, 1, 0x1f, 0, 0, -1); return; }   /* no multiplexer: DM */
     if (dlci == 0) {
         uint8_t type = info[0] >> 2;
         int is_cmd = (info[0] >> 1) & 1;
@@ -231,7 +243,10 @@ static int l2_open(void *ctx, uint16_t psm)
 {
     (void)ctx;
     H.opens[psm]++;
-    if (H.ch_state[psm] == BT_CH_NONE) { H.ch_state[psm] = BT_CH_PENDING; H.ch_age[psm] = 0; }
+    if (H.ch_state[psm] == BT_CH_NONE) {
+        H.ch_state[psm] = BT_CH_PENDING; H.ch_age[psm] = 0;
+        if (psm == BT_PSM_RFCOMM) H.mux_open = H.dlc_open = H.mux_was_closed = 0;   /* a new channel */
+    }
     H.nr_left[psm] = H.not_ready_writes;
     return 0;
 }
@@ -249,7 +264,7 @@ static int l2_write(void *ctx, uint16_t psm, const uint8_t *p, unsigned n)
     if (H.ch_state[psm] == BT_CH_PENDING) return BT_L2_NOT_READY;
     if (H.ch_state[psm] != BT_CH_OPEN) return 0x65;
     if (H.nr_left[psm] > 0) { H.nr_left[psm]--; return BT_L2_NOT_READY; }
-    if (psm == BT_PSM_SDP) hs_sdp_rx(p, n);
+    if (psm == BT_PSM_SDP) { H.sdp_requests++; if (H.lose_sdp > 0) { H.lose_sdp--; return 0; } hs_sdp_rx(p, n); }
     else hs_rfcomm_rx(p, n);
     return 0;
 }
@@ -274,6 +289,7 @@ static void run(unsigned ms)
         now += 10;
         for (int psm = 0; psm < 4; psm++)
             if (H.ch_state[psm] == BT_CH_PENDING && ++H.ch_age[psm] > H.open_delay) H.ch_state[psm] = BT_CH_OPEN;
+        if (H.drop_in > 0 && --H.drop_in == 0) H.ch_state[BT_PSM_RFCOMM] = BT_CH_NONE;
         /* deliver what the headset said (a copy: delivery can queue more) */
         unsigned n = H.air_n;
         static struct { uint16_t psm; uint8_t d[700]; unsigned n; } batch[64];
@@ -459,17 +475,96 @@ static void test_close_and_reopen(void)
     CHECK_EQ(S.phase, HB_BT_OPEN);
     bt_link_close(&S);
     CHECK_EQ(S.phase, HB_BT_IDLE);
-    CHECK_EQ(H.mux_open, 0);                 /* DISC on the channel and the multiplexer */
-    CHECK_EQ(H.dlc_open, 0);
-    /* the L2CAP channel stays up; opening again runs RFCOMM on it */
+    CHECK_EQ(H.dlc_open, 0);                 /* DISC on the data channel... */
+    CHECK_EQ(H.mux_open, 1);                 /* ...but not the multiplexer (the P40i won't take a new one) */
+    /* the L2CAP channel stays up; opening again reuses it and its multiplexer */
     bt_link_open(&S, k_svc, 2, S.channel, S.match, now);
     run(3000);
     CHECK_EQ(S.phase, HB_BT_OPEN);
     CHECK_EQ(H.opens[BT_PSM_RFCOMM], 1);
+    CHECK_EQ(H.mux_sabms, 1);
     uint8_t m[3] = { 1, 2, 3 }, back[8];
     CHECK_EQ(bt_link_write(&S, m, 3), 0);
     run(200);
     CHECK_EQ(read_all(back, sizeof back), 3);
+}
+
+/* The device drops the L2CAP channel shortly after the data channel closes, before or during the
+ * next session's setup on it: that session moves to a new channel instead of failing. */
+static void test_reopen_while_device_drops_channel(void)
+{
+    static const int delays[] = { 1, 31, 32 };         /* before setup (the 300 ms settle), and during it */
+    for (unsigned d = 0; d < sizeof delays / sizeof delays[0]; d++) {
+        int delay = delays[d];
+        reset_world();
+        H.drop_after_disc = delay;
+        open_default();
+        run(3000);
+        CHECK_EQ(S.phase, HB_BT_OPEN);
+        bt_link_close(&S);
+        bt_link_open(&S, k_svc, 2, S.channel, S.match, now);
+        run(5000);
+        CHECK_EQ(S.phase, HB_BT_OPEN);
+        CHECK_EQ(H.opens[BT_PSM_RFCOMM], 2);                /* a new channel */
+        CHECK_EQ(H.ch_state[BT_PSM_RFCOMM], BT_CH_OPEN);
+        uint8_t m[3] = { 4, 5, 6 }, back[8];
+        CHECK_EQ(bt_link_write(&S, m, 3), 0);
+        run(200);
+        CHECK_EQ(read_all(back, sizeof back), 3);
+    }
+}
+
+/* The device closed the multiplexer itself but kept the L2CAP channel: the reused session's PN gets
+ * DM, so the multiplexer is opened again. */
+static void test_reopen_after_device_closed_mux(void)
+{
+    reset_world();
+    open_default();
+    run(3000);
+    CHECK_EQ(S.phase, HB_BT_OPEN);
+    bt_link_close(&S);
+    H.mux_open = 0;
+    bt_link_open(&S, k_svc, 2, S.channel, S.match, now);
+    run(3000);
+    CHECK_EQ(S.phase, HB_BT_OPEN);
+    CHECK_EQ(H.mux_sabms, 2);
+    CHECK_EQ(H.opens[BT_PSM_RFCOMM], 1);
+}
+
+/* Like the P40i: a multiplexer closed with DISC can't be reopened on the same L2CAP channel. The old
+ * resident closed it on every exit, and every later open failed with "mux refused". */
+static void test_device_refuses_new_mux(void)
+{
+    reset_world();
+    open_default();
+    run(3000);
+    for (int i = 0; i < 3; i++) {
+        bt_link_close(&S);
+        CHECK_EQ(H.mux_was_closed, 0);
+        bt_link_open(&S, k_svc, 2, S.channel, S.match, now);
+        run(3000);
+        CHECK_EQ(S.phase, HB_BT_OPEN);
+    }
+    CHECK_EQ(H.mux_sabms, 1);
+}
+
+/* The first SDP request on a new channel goes unanswered: ask again rather than time out. */
+static void test_sdp_request_lost(void)
+{
+    reset_world();
+    H.lose_sdp = 1;
+    open_default();
+    run(4000);
+    CHECK_EQ(S.phase, HB_BT_OPEN);
+    CHECK_EQ(H.sdp_requests, 2);
+    /* never answered: still gives up, after the resends */
+    reset_world();
+    H.lose_sdp = 100;
+    open_default();
+    run(12000);
+    CHECK_EQ(S.phase, HB_BT_FAILED);
+    CHECK_EQ(S.err, HB_BT_ERR_SDP_TIMEOUT);
+    CHECK_EQ(H.sdp_requests, 3);
 }
 
 static void test_firmware_not_ready(void)
@@ -497,6 +592,10 @@ int main(void)
     test_foreign_rfcomm();
     test_reopen_with_known_channel();
     test_close_and_reopen();
+    test_reopen_while_device_drops_channel();
+    test_reopen_after_device_closed_mux();
+    test_device_refuses_new_mux();
+    test_sdp_request_lost();
     test_firmware_not_ready();
     if (failures) { printf("%d check(s) failed\n", failures); return 1; }
     printf("test_bt_link: all passed\n");

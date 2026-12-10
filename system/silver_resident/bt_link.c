@@ -9,6 +9,8 @@
 #define L2_SETTLE_MS         300u
 #define NOT_READY_BACKOFF_MS 250u
 #define SDP_TIMEOUT_MS       5000u
+#define SDP_RESEND_MS        1500u   /* the first request on a new channel is sometimes lost */
+#define SDP_RESENDS          2u
 
 static void zero(void *p, unsigned n) { uint8_t *b = (uint8_t *)p; for (unsigned i = 0; i < n; i++) b[i] = 0; }
 static void copy(void *d, const void *s, unsigned n)
@@ -24,9 +26,18 @@ static void set_phase(bt_link_t *s, uint8_t ph, uint32_t now)
     s->t_retry = now;
 }
 
+/* Close the data channel but keep the multiplexer: the L2CAP channel stays up (the nano can't close
+ * it), and the P40i refuses a new multiplexer on it once the old one was closed. */
+static void close_rfcomm(bt_link_t *s)
+{
+    if (s->phase != HB_BT_RFC_SETUP && s->phase != HB_BT_OPEN) return;
+    rfc_close_dlc(&s->rfc);
+    s->mux_up = s->rfc.mux_up;
+}
+
 void bt_link_fail(bt_link_t *s, uint8_t err, int detail, uint32_t now)
 {
-    if (s->phase == HB_BT_RFC_SETUP || s->phase == HB_BT_OPEN) rfc_close(&s->rfc);
+    close_rfcomm(s);
     s->err = err;
     s->detail = detail;
     set_phase(s, HB_BT_FAILED, now);
@@ -86,14 +97,23 @@ static void begin_sdp(bt_link_t *s, uint32_t now)
     if (rc) bt_link_fail(s, HB_BT_ERR_L2CAP_OPEN, rc, now);
 }
 
+static void open_rfcomm_l2(bt_link_t *s, uint32_t now)
+{
+    s->l2_open_issued = 1;
+    s->mux_up = 0;                  /* a new channel has no multiplexer */
+    int rc = s->l2.open(s->l2.ctx, BT_PSM_RFCOMM);
+    if (rc) bt_link_fail(s, HB_BT_ERR_L2CAP_OPEN, rc, now);
+}
+
 static void begin_rfcomm(bt_link_t *s, uint32_t now)
 {
     set_phase(s, HB_BT_RFC_OPEN, now);
+    s->l2_open_issued = 0;
     int st = s->l2.state(s->l2.ctx, BT_PSM_RFCOMM);
+    if (st != BT_CH_OPEN) s->mux_up = 0;
     if (st == BT_CH_FOREIGN) { bt_link_fail(s, HB_BT_ERR_RFCOMM_BUSY, 0, now); return; }
     if (st == BT_CH_OPEN || st == BT_CH_PENDING) return;
-    int rc = s->l2.open(s->l2.ctx, BT_PSM_RFCOMM);
-    if (rc) bt_link_fail(s, HB_BT_ERR_L2CAP_OPEN, rc, now);
+    open_rfcomm_l2(s, now);
 }
 
 void bt_link_open(bt_link_t *s, const hb_bt_service_t *svc, unsigned n, int channel, int match, uint32_t now)
@@ -114,7 +134,7 @@ void bt_link_open(bt_link_t *s, const hb_bt_service_t *svc, unsigned n, int chan
 
 void bt_link_close(bt_link_t *s)
 {
-    if (s->phase == HB_BT_RFC_SETUP || s->phase == HB_BT_OPEN) rfc_close(&s->rfc);
+    close_rfcomm(s);
     s->phase = HB_BT_IDLE;
     s->err = HB_BT_ERR_NONE;
     s->tx_r = s->tx_w = 0;
@@ -163,6 +183,7 @@ void bt_link_rx(bt_link_t *s, uint16_t psm, const uint8_t *p, unsigned n, uint32
             s->sdp_req_len = sdp_build_request(s->sdp_req, sizeof s->sdp_req, s->sdp_tid,
                                                s->sdp_cont, s->sdp_cont_len);
             s->sdp_sent = 0;
+            s->sdp_tries = 0;
             s->t_phase = now;
             return;
         }
@@ -194,6 +215,7 @@ void bt_link_poll(bt_link_t *s, uint32_t now)
             s->sdp_cont_len = 0;
             s->sdp_req_len = sdp_build_request(s->sdp_req, sizeof s->sdp_req, s->sdp_tid, 0, 0);
             s->sdp_sent = 0;
+            s->sdp_tries = 0;
         } else if ((uint32_t)(now - s->t_phase) >= L2_OPEN_TIMEOUT_MS) {
             bt_link_fail(s, HB_BT_ERR_L2CAP_TIMEOUT, BT_PSM_SDP, now);
         }
@@ -205,7 +227,7 @@ void bt_link_poll(bt_link_t *s, uint32_t now)
             if ((int32_t)(now - s->t_retry) < 0) return;
             int rc = s->l2.write(s->l2.ctx, BT_PSM_SDP, s->sdp_req, s->sdp_req_len);
             s->l2_writes++;
-            if (rc == 0) { s->sdp_sent = 1; s->t_phase = now; }
+            if (rc == 0) { s->sdp_sent = 1; s->t_phase = s->t_retry = now; }
             else if (rc == BT_L2_NOT_READY) {
                 s->l2_not_ready++;
                 s->t_retry = now + NOT_READY_BACKOFF_MS;
@@ -213,16 +235,33 @@ void bt_link_poll(bt_link_t *s, uint32_t now)
             } else bt_link_fail(s, HB_BT_ERR_SDP, rc, now);
         } else if ((uint32_t)(now - s->t_phase) >= SDP_TIMEOUT_MS) {
             bt_link_fail(s, HB_BT_ERR_SDP_TIMEOUT, 0, now);
+        } else if (s->sdp_tries < SDP_RESENDS && (uint32_t)(now - s->t_retry) >= SDP_RESEND_MS) {
+            /* No answer yet: ask again, under a new transaction id so a late answer to the
+             * first request is ignored rather than counted twice. */
+            s->sdp_tid++;
+            s->sdp_req_len = sdp_build_request(s->sdp_req, sizeof s->sdp_req, s->sdp_tid,
+                                               s->sdp_cont_len ? s->sdp_cont : 0, s->sdp_cont_len);
+            s->sdp_sent = 0;
+            s->t_retry = now;
+            s->sdp_tries++;
+            s->sdp_resends++;
         }
         return;
 
     case HB_BT_RFC_OPEN: {
         int st = s->l2.state(s->l2.ctx, BT_PSM_RFCOMM);
+        if (st == BT_CH_FOREIGN) { bt_link_fail(s, HB_BT_ERR_RFCOMM_BUSY, 0, now); return; }
+        if (st == BT_CH_NONE && !s->l2_open_issued) {
+            /* the channel we meant to reuse went away: open a new one */
+            s->t_phase = s->t_retry = now;
+            open_rfcomm_l2(s, now);
+            return;
+        }
         if (st == BT_CH_OPEN) {
             if ((uint32_t)(now - s->t_retry) < L2_SETTLE_MS) return;
             rfc_init(&s->rfc, rfc_send_cb, rfc_data_cb, s);
             set_phase(s, HB_BT_RFC_SETUP, now);
-            if (rfc_start(&s->rfc, (uint8_t)s->channel, now) != 0)
+            if (rfc_start(&s->rfc, (uint8_t)s->channel, s->mux_up, now) != 0)
                 bt_link_fail(s, HB_BT_ERR_RFCOMM, s->rfc.err ? (int)s->rfc.err : RFC_ERR_SEND, now);
         } else {
             s->t_retry = now;                               /* settle counts from "open" */
@@ -234,7 +273,17 @@ void bt_link_poll(bt_link_t *s, uint32_t now)
 
     case HB_BT_RFC_SETUP:
     case HB_BT_OPEN:
-        if (s->l2.state(s->l2.ctx, BT_PSM_RFCOMM) != BT_CH_OPEN) { bt_link_fail(s, HB_BT_ERR_CLOSED, BT_PSM_RFCOMM, now); return; }
+        if (s->l2.state(s->l2.ctx, BT_PSM_RFCOMM) != BT_CH_OPEN) {
+            if (s->phase == HB_BT_RFC_SETUP && !s->l2_open_issued) {
+                /* the device dropped the channel we were reusing: start over on a new one */
+                s->rfc.state = RFC_IDLE;
+                set_phase(s, HB_BT_RFC_OPEN, now);
+                open_rfcomm_l2(s, now);
+                return;
+            }
+            bt_link_fail(s, HB_BT_ERR_CLOSED, BT_PSM_RFCOMM, now);
+            return;
+        }
         rfc_tick(&s->rfc, now);
         if (s->rfc.state == RFC_FAILED) {
             bt_link_fail(s, s->rfc.err == RFC_ERR_REMOTE_CLOSED ? HB_BT_ERR_CLOSED : HB_BT_ERR_RFCOMM, (int)s->rfc.err, now);

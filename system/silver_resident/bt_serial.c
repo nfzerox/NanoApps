@@ -227,7 +227,21 @@ static int l2_write(void *ctx, uint16_t psm, const uint8_t *p, unsigned n)
 }
 
 /* ---- the API -------------------------------------------------------------------------------- */
-static void touch(void) { s_last_api = hb_time_uptime_ms(); }
+static void trace_phase(void);
+
+/* Every API call renews the lease, but first ends a link whose lease ran out: the app that opened
+ * it exited, and nothing may have polled since (the dispatch hook doesn't run while the nano sits
+ * on the home screen or sleeps). Without this the next app would inherit that link, however old. */
+static void touch(void)
+{
+    uint32_t now = hb_time_uptime_ms();
+    if (s_link.phase != HB_BT_IDLE && (uint32_t)(now - s_last_api) >= HB_BT_LEASE_MS) {
+        hb_trace_log("BTLEASE ", s_link.phase, now - s_last_api);
+        bt_link_close(&s_link);
+        trace_phase();
+    }
+    s_last_api = now;
+}
 
 static int same_services(const hb_bt_service_t *a, unsigned na, const hb_bt_service_t *b, unsigned nb)
 {
