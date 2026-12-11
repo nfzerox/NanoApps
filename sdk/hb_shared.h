@@ -73,6 +73,9 @@ typedef struct hb_shared {
     /* Appended (version unchanged): Bluetooth serial link, see hb_bt.h. Check
      * bt.magic == HB_BT_SLOT_MAGIC first: older residents end before it. */
     hb_bt_slot_t bt;
+    /* Appended (version unchanged): networking over Bluetooth tethering, see hb_net.h.
+     * Check net.magic == HB_NET_SLOT_MAGIC first: older residents end before it. */
+    hb_net_slot_t net;
 } hb_shared_t;
 
 /* Set by the image's entry (resident: its own block; app: the entry argument). */
