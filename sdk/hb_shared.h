@@ -15,6 +15,7 @@
 #define HB_SHARED_H
 
 #include <stdint.h>
+#include "hb_net.h"
 #include "hb_statusicon.h"
 #include "hb_bt.h"
 

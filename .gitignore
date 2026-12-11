@@ -25,3 +25,5 @@ tools/dependencies/*/target/
 *.rb3
 *.download
 /firmware/*.bin
+/lwip/
+/tls/
