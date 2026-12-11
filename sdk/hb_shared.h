@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include "hb_net.h"
 #include "hb_statusicon.h"
+#include "hb_bt.h"
 
 #define HB_SHARED_MAGIC    0x48534248u   /* 'HBSH' */
 #define HB_SHARED_VERSION  2u
@@ -69,9 +70,9 @@ typedef struct hb_shared {
     /* Appended (version unchanged): status-bar icons, see hb_statusicon.h. Check
      * statusicon.magic == HB_STATUSICON_SLOT_MAGIC first: older residents end before it. */
     hb_statusicon_slot_t statusicon;
-    /* Appended (version unchanged): networking over Bluetooth tethering, see hb_net.h.
-     * Check net.magic == HB_NET_SLOT_MAGIC first: older residents end before it. */
-    hb_net_slot_t net;
+    /* Appended (version unchanged): Bluetooth serial link, see hb_bt.h. Check
+     * bt.magic == HB_BT_SLOT_MAGIC first: older residents end before it. */
+    hb_bt_slot_t bt;
 } hb_shared_t;
 
 /* Set by the image's entry (resident: its own block; app: the entry argument). */

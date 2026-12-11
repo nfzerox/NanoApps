@@ -26,6 +26,7 @@
  */
 #include "hb_sdk.h"
 #include "compat_fixes.h"
+#include "bt_serial.h"
 #include "hb_silver_res.h"
 #include "hb_silver_uitask.h"
 #include "hb_silver_icon.h"
@@ -802,6 +803,7 @@ static dtor_t s_orig_dtor0[2], s_orig_dtor1[2];
 /* the view's visibility handler — the OS calls it with false when hiding the view
  * (quit transition), before destruction. We do it so the heartbeat can't fire into 
  * a hidden/freed view. */
+static void hb_nav_backswipe_set(int enabled);
 typedef void (*vis_fn_t)(void *self, int show);
 static vis_fn_t s_orig_visibility[2];
 
@@ -814,6 +816,17 @@ static void hb_visibility_hook(void *self, int show)
     {
         vis_fn_t f = s_orig_visibility[hb_view_kind(self)];
         if (f) f(self, show);
+    }
+    /* Shown again after being covered (e.g. double-click Home -> Now Playing -> swipe
+     * back): the hide above destroyed the heartbeat, and its only other restart is
+     * inside the draw hook, which needs an Inval that only the heartbeat sends. Re-arm
+     * here, or the app stops drawing and polling touch until relaunched. */
+    if (show && (s_surface_frame || s_gl_frame_fn) && !s_timer_started) {
+        s_timer_started = 1;
+        hb_surface_start_timer(self);
+        ((gfx0_t)(A_VIEW_INVAL | 1u))(self);
+        hb_nav_backswipe_set(0);     /* surface apps run with the OS edge swipe-back off */
+        hb_trace_log("XREARM  ", (uint32_t)(uintptr_t)self, 0);
     }
 }
 
@@ -969,7 +982,14 @@ static void hb_exit_hook(void *self, int dst)
 {
     hb_trace_log("XEXIT   ", (uint32_t)(uintptr_t)self, (uint32_t)dst);
     exit_fn_t f = s_orig_exit[hb_view_kind(self)];
-    hb_surface_teardown();
+    /* dst 8 = the OS covering us with another screen (Now Playing via double-click
+     * Home), NOT leaving for Home (observed 0x13). Tearing down there left a live view
+     * with no app behind it after swiping back. Keep the app; the visibility hook
+     * re-arms the heartbeat when the view is shown again. */
+    if (dst != 8)
+        hb_surface_teardown();
+    else
+        hb_nav_backswipe_set(1);     /* the covering screen needs the OS swipe-back */
     if (f) f(self, dst);
 }
 
@@ -1765,6 +1785,10 @@ static int rawmsg_hook(void *self, void *msg)
 __attribute__((section(".text.hook"), used, noinline))
 static int action_hook(void *self, const char *name, void *msg)
 {
+    /* Bluetooth serial link upkeep (hb_bt.h). This dispatch hook is the context n7airpods proved
+     * safe for L2CAP work. Cheap when idle; opens nothing until an app asks. */
+    bt_serial_poll();
+
     /* (2) Once per boot: build every forwarding trampoline (in our .bss) from
      * the verified 39A10023 stock prologue, then point the firmware entry at our
      * hook. Always from the stock bytes, so a firmware entry a previous boot
@@ -2954,6 +2978,9 @@ void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_vers
     s_shared.net.magic = HB_NET_SLOT_MAGIC;
     s_shared.statusicon.get   = hb_statusicon_get;
     s_shared.statusicon.magic = HB_STATUSICON_SLOT_MAGIC;
+    bt_serial_init();
+    s_shared.bt.get   = bt_serial_api;
+    s_shared.bt.magic = HB_BT_SLOT_MAGIC;
     hb_shared = &s_shared;
 
     /* Find the previous boot's ring (DRAM survives a panic reboot) before our

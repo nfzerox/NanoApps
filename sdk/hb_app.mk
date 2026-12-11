@@ -55,6 +55,7 @@ SDK_SRCS := \
     $(SDK_DIR)/hb_tether.c \
     $(SDK_DIR)/hb_nettest.c \
     $(SDK_DIR)/hb_statusicon.c \
+    $(SDK_DIR)/hb_bt.c \
     $(SDK_DIR)/hb_time.c \
     $(SDK_DIR)/hb_fpu.c \
     $(SDK_DIR)/hb_silver_app.c \

@@ -173,6 +173,30 @@ Optional iOS game ports live under `ports/`. Run `python3 tools/build_ios_game.p
 
 **Keep the compiled app small.** There is a practical ceiling on an app's executable image (code plus bundled assets). If an app grows past roughly half a megabyte, it can fail to launch in a way that's easy to misread as a random bug: the device hangs or reboots when you open the app — and whether it happens can shift between compiler versions, so the same code may run for you and crash for someone else. Large **image assets** are almost always the cause; a single full-color bitmap can be 50 to 100 KB. If you hit this, downscale big images, use a more compact color format (for example RGB565 instead of ARGB8888 where you don't need alpha), or load them at runtime instead of compiling them in. The build prints the image size when it packs the app, so keep an eye on it and leave some headroom.
 
+### Talk to Bluetooth headphones
+
+Many headphones take their settings over a Bluetooth serial port (RFCOMM). The nano's firmware has no RFCOMM, so the resident provides it ([`sdk/hb_bt.h`](sdk/hb_bt.h)): it finds the service you ask for on the device the nano is playing to, opens it, and gives your app a message pipe. Call it from your frame callback:
+
+```c
+#include "hb_bt.h"
+
+hb_bt_service_t svc;
+hb_bt_uuid16(&svc, 0x1101);                // Serial Port Profile (or a vendor UUID, with a mask)
+const hb_bt_api_t *bt = hb_bt();           // NULL on an older resident
+if (bt) bt->open(&svc, 1);
+
+// every frame:
+bt->poll();
+hb_bt_status_t st = { .size = sizeof st };
+bt->status(&st);
+if (st.phase == HB_BT_OPEN) {
+    bt->write(msg, len);                   // one message
+    n = bt->read(buf, sizeof buf);         // received bytes
+}
+```
+
+The link closes a few seconds after your app stops calling the API. Firmware 1.1.2 only. The firmware routines it builds on were found by [n7airpods](https://github.com/danfragoso/n7airpods); [OpenSCQ30 for iPod nano](https://github.com/KawashiroDev/openscq30-nano) (Soundcore headphones) uses it.
+
 ### Run a one-off harness
 
 `apps/` are Home Screen surface apps. For low-level bring-up there are standalone probes under `harnesses/` (button, touch, brightness, filesystem, and font tests) that are built and SCSI-exec'd once, without a Home Screen install:
