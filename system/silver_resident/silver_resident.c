@@ -2223,11 +2223,18 @@ static void hb_tr_autostart(void)
 {
     const hb_net_api_t *api;
     hb_net_status_t st;
-    if (s_tr_auto_done || hb_time_uptime_ms() < TR_AUTOSTART_MS)
+    if (s_tr_auto_done)
+        return;
+    /* Look at the saved switch first: when Tethering was left off (the usual case)
+     * this is the only work the clock hook ever does for it, and the uptime timer
+     * is not touched at all. */
+    if (!hb_tether_want_on()) {
+        s_tr_auto_done = 1;
+        return;
+    }
+    if (hb_time_uptime_ms() < TR_AUTOSTART_MS)
         return;
     s_tr_auto_done = 1;
-    if (!hb_tether_want_on())
-        return;
     api = hb_net_get();
     if (!api)
         return;
