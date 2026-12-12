@@ -2628,9 +2628,12 @@ static void hb_tr_switch(int on)
     hb_trace_log("TRSWITCH", (uint32_t)on, st.state);
 }
 
-/* Once per boot, a little after startup: if Tethering was left on, bring the link up
- * without anyone opening Settings. netd waits for Bluetooth and retries on its own. */
+/* If Tethering was left on, bring the link up without anyone opening Settings. netd is
+ * not loaded (and its memory not taken) until both switches are on: the saved Tethering
+ * switch and the Bluetooth switch. Whether the phone is actually in range is only known
+ * by trying, so netd's own retries (slow, once it has failed a few times) settle that. */
 #define TR_AUTOSTART_MS   15000u
+#define TR_BT_STACK_RUNNING_ADDR 0x0891a998u   /* same flag netd reads as fw_stack_running() */
 static uint8_t s_tr_auto_done;
 
 static void hb_tr_autostart(void)
@@ -2646,6 +2649,10 @@ static void hb_tr_autostart(void)
         s_tr_auto_done = 1;
         return;
     }
+    /* Bluetooth is off: leave netd unloaded and look again on a later tick, in case
+     * it gets switched on. */
+    if (*(const volatile uint32_t *)(uintptr_t)TR_BT_STACK_RUNNING_ADDR == 0)
+        return;
     if (hb_time_uptime_ms() < TR_AUTOSTART_MS)
         return;
     s_tr_auto_done = 1;
