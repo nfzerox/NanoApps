@@ -69,6 +69,12 @@ _Static_assert(sizeof(hb_pollfd_t) == sizeof(struct pollfd), "pollfd");
 #define NETD_TX_STALL_MS          8000u
 #define NETD_BACKOFF_MIN_MS       2000u
 #define NETD_BACKOFF_MAX_MS       60000u
+/* A phone that has not answered for a while is most likely not in range (or its
+ * hotspot is off). After this many failed attempts in a row, retry only every few
+ * minutes instead of every minute: each attempt wakes the Bluetooth stack and holds
+ * the manager thread for up to the connect timeout. */
+#define NETD_FAIL_STREAK_SLOW     6u
+#define NETD_BACKOFF_SLOW_MS      300000u
 #define NETD_TICK_MS              200u
 #define NETD_TXQ                  16u
 #define NETD_FRAME_MAX            1600u
@@ -109,6 +115,7 @@ static uint32_t   s_state_since;
 static uint32_t   s_retry_at;
 static uint32_t   s_backoff;
 static uint32_t   s_attempts;
+static uint32_t   s_fail_streak;     /* failed attempts since the link was last up */
 static uint32_t   s_last_error;
 static uint32_t   s_last_status;
 static uint32_t   s_up_since;
@@ -456,7 +463,11 @@ static void link_fail(uint32_t reason, uint32_t status)
     if (s_backoff < NETD_BACKOFF_MIN_MS)
         s_backoff = NETD_BACKOFF_MIN_MS;
     s_retry_at = fw_now_ms() + s_backoff;
-    s_backoff = s_backoff * 2 > NETD_BACKOFF_MAX_MS ? NETD_BACKOFF_MAX_MS : s_backoff * 2;
+    s_fail_streak++;
+    if (s_fail_streak >= NETD_FAIL_STREAK_SLOW)
+        s_backoff = NETD_BACKOFF_SLOW_MS;
+    else
+        s_backoff = s_backoff * 2 > NETD_BACKOFF_MAX_MS ? NETD_BACKOFF_MAX_MS : s_backoff * 2;
     set_state_locked(s_enabled ? HB_NET_RETRY : HB_NET_OFF);
     fw_mutex_unlock(&s_lock);
 
@@ -591,6 +602,7 @@ static void manager_step(void)
         fw_mutex_lock(&s_lock);
         set_state_locked(HB_NET_OFF);
         s_backoff = 0;
+        s_fail_streak = 0;
         fw_mutex_unlock(&s_lock);
         return;
     }
@@ -670,6 +682,7 @@ static void manager_step(void)
             fw_mutex_lock(&s_lock);
             s_up_since = now;
             s_backoff = 0;
+            s_fail_streak = 0;
             s_last_error = HB_NET_FAIL_NONE;
             set_state_locked(HB_NET_UP);
             fw_mutex_unlock(&s_lock);
@@ -735,6 +748,7 @@ static int api_start(const uint8_t phone[6])
         mcopy(s_phone, phone, 6);
         s_enabled = 1;
         s_attempts = 0;
+        s_fail_streak = 0;
         s_backoff = 0;
         s_retry_at = fw_now_ms();
         if (s_state == HB_NET_OFF)
