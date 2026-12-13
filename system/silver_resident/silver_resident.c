@@ -153,7 +153,7 @@ static const hb_net_api_t *hb_net_get(void)
         hb_trace_log("NETDLOAD", st, len);
         /* A missing file may be installed later this boot; anything else
          * (checksum, ABI, allocation) will not fix itself. */
-        if ((st >> 24) != 1u)
+        if ((st >> 24) != 1u && (st >> 24) != 3u)   /* 3 = no room right now: may work later */
             s_net_load_failed = 1;
         return 0;
     }
