@@ -392,6 +392,18 @@ static void tcpip_link_up(void *arg)
     dhcp_start(&s_netif);
 }
 
+/* Runs on the lwIP thread when unloading; never returns. */
+extern void netd_sys_tcpip_exit(void);
+extern int  netd_sys_tcpip_done(void);
+extern int  netd_sys_shutdown(void);
+
+static void tcpip_quit_cb(void *arg)
+{
+    (void)arg;
+    UNLOCK_TCPIP_CORE();     /* the lwIP thread holds the core lock while it runs callbacks */
+    netd_sys_tcpip_exit();
+}
+
 static void tcpip_link_down(void *arg)
 {
     (void)arg;
@@ -705,15 +717,20 @@ static void manager_step(void)
     }
 }
 
+static volatile int s_quit;        /* unloading: the manager thread leaves its loop */
+static volatile int s_mgr_done;
+
 static void *manager_thread(void *arg)
 {
     (void)arg;
     NETD_LOG("MGRSTART", 0, 0);
     for (;;) {
         fw_mutex_lock(&s_lock);
-        if (!s_fatal && s_tx_count == 0)
+        if (!s_fatal && s_tx_count == 0 && !s_quit)
             fw_cond_wait_ms(&s_cond, &s_lock, NETD_TICK_MS);
         fw_mutex_unlock(&s_lock);
+        if (s_quit)
+            break;
         if (s_fatal) {
             fw_sleep_ms(1000);
             continue;
@@ -727,6 +744,11 @@ static void *manager_thread(void *arg)
             fw_cond_wait_ms(&s_cond, &s_lock, 20);
         fw_mutex_unlock(&s_lock);
     }
+    /* Detach first so the OS reaps this thread, then say we are done: from here on only
+     * the return into the OS is left to run from this image. */
+    NETD_LOG("MGREXIT", 0, 0);
+    fw_thread_detach(&s_thread);
+    s_mgr_done = 1;
     return NULL;
 }
 
@@ -989,6 +1011,107 @@ static void api_close_all(void)
         lwip_close(s);
 }
 
+/* ---- Unloading --------------------------------------------------------------
+ * Called repeatedly by the resident from its UI tick after Tethering is switched off.
+ * Each call does a little and returns at once. In order: stop the link and let the
+ * Bluetooth stack finish with our callbacks, close the sockets, stop the manager
+ * thread, stop the lwIP thread, then destroy every OS object we created. When it
+ * reports 1 no netd thread runs in the image any more and the image can be freed. */
+
+#define NETD_UNL_STAGE_MS   5000u
+#define NETD_UNL_QUIET_MS   500u     /* for the stack to finish with the closed channel */
+#define NETD_UNL_SETTLE_MS  300u     /* for exiting threads to leave the image */
+
+static uint32_t s_unl_stage;
+static uint32_t s_unl_t0;
+static uint32_t s_unl_quiet_at;
+
+static int api_unload(void)
+{
+    uint32_t now = fw_now_ms();
+    switch (s_unl_stage) {
+    case 0:
+        api_stop();
+        s_unl_t0 = now;
+        s_unl_quiet_at = 0;
+        s_unl_stage = 1;
+        return 0;
+
+    case 1: {
+        fw_mutex_lock(&s_lock);
+        int quiet = s_state == HB_NET_OFF && s_cid == 0 && !s_tx_inflight && !s_l2cap_open;
+        fw_mutex_unlock(&s_lock);
+        if (!quiet) {
+            s_unl_quiet_at = 0;
+            if (now - s_unl_t0 > NETD_UNL_STAGE_MS) {
+                NETD_LOG("UNLTMO", 1, 0);
+                s_unl_stage = 0;
+                return -2;
+            }
+            return 0;
+        }
+        if (!s_unl_quiet_at)
+            s_unl_quiet_at = now ? now : 1;
+        if (now - s_unl_quiet_at < NETD_UNL_QUIET_MS)
+            return 0;
+        api_close_all();
+        s_quit = 1;
+        fw_mutex_lock(&s_lock);
+        fw_cond_signal(&s_cond);
+        fw_mutex_unlock(&s_lock);
+        s_unl_t0 = now;
+        s_unl_stage = 2;
+        return 0;
+    }
+
+    case 2:
+        if (s_mgr_done || !s_thread_started) {
+            if (s_lwip_started)
+                tcpip_callback(tcpip_quit_cb, NULL);
+            s_unl_t0 = now;
+            s_unl_stage = 3;
+            return 0;
+        }
+        if (now - s_unl_t0 > NETD_UNL_STAGE_MS) {
+            NETD_LOG("UNLTMO", 2, 0);
+            s_quit = 0;                 /* the manager thread is still running: carry on */
+            s_unl_stage = 0;
+            return -2;
+        }
+        return 0;
+
+    case 3:
+        if (netd_sys_tcpip_done()) {
+            s_unl_t0 = now;
+            s_unl_stage = 4;
+            return 0;
+        }
+        if (now - s_unl_t0 > NETD_UNL_STAGE_MS) {
+            NETD_LOG("UNLTMO", 3, 0);
+            s_unl_stage = 9;            /* the manager thread is gone: not usable again */
+            return -1;
+        }
+        return 0;
+
+    case 4:
+        if (now - s_unl_t0 < NETD_UNL_SETTLE_MS)
+            return 0;
+        if (s_lwip_started)
+            fw_cond_destroy(&s_init_cond);
+        netd_sys_shutdown();
+        fw_cond_destroy(&s_cond);
+        fw_mutex_destroy(&s_lock);
+        fw_mutex_destroy(&s_log_lock);
+        fw_clock_shutdown();
+        s_unl_stage = 5;
+        return 1;
+
+    case 5:
+        return 1;
+    }
+    return -1;
+}
+
 static const hb_net_api_t s_api = {
     .magic = HB_NET_API_MAGIC,
     .version = HB_NET_API_VERSION,
@@ -1021,6 +1144,7 @@ static const hb_net_api_t s_api = {
     .tls_recv = netd_tls_recv,
     .tls_close = netd_tls_close,
     .tls_info = netd_tls_info,
+    .unload = api_unload,
 };
 
 /* ---- Entry ------------------------------------------------------------------- */

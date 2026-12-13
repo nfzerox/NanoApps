@@ -54,6 +54,8 @@
 
 static const hb_net_api_t *s_net_api;
 static uint8_t s_net_load_failed;
+static uint8_t s_tr_unload;          /* netd is shutting down; see hb_tr_unload_step() */
+static uint8_t s_tr_screen_seen;     /* the Tethering screen refreshed since the last clock tick */
 /* ---- Services netd's TLS asks of the host: the clock and physical entropy ----------- */
 
 static int32_t hb_days_from_civil(int32_t y, int32_t m, int32_t d)
@@ -135,6 +137,8 @@ static void hb_netd_trace(const char *tag, uint32_t a, uint32_t b)
 static hb_netd_host_t s_netd_host = { HB_NETD_HOST_MAGIC, 3u, hb_netd_trace,
                                      hb_host_unix_time, hb_host_entropy, 0, hb_fs_read };
 
+static void *s_net_arena;          /* netd's image, freed again when it unloads */
+
 static const hb_net_api_t *hb_net_get(void)
 {
     if (s_net_api || s_net_load_failed)
@@ -163,6 +167,7 @@ static const hb_net_api_t *hb_net_get(void)
     }
     hb_trace_log("NETDOK  ", (uint32_t)(uintptr_t)base, span);
     s_net_api = api;
+    s_net_arena = arena;
     return api;
 }
 
@@ -513,12 +518,15 @@ static const struct { uint8_t s, mi, h, d, mo; uint16_t y; uint8_t w; } k_dt941 
 
 static void hb_pwr_refresh(void);
 static void hb_tr_autostart(void);
+static void hb_tr_idle_tick(void);
+static void hb_tr_unload_step(void);
 
 __attribute__((section(".text.hook"), used, noinline))
 static int hb_dtts_hook(void *self, void *out, unsigned size, int fmt, const void *dt)
 {
     if (fmt == CLOCK_FMT_A || fmt == CLOCK_FMT_B) {
         hb_pwr_refresh();               /* the bar's clock tick: let the tether icon follow */
+        hb_tr_idle_tick();              /* free netd again once Tethering is off */
         hb_tr_autostart();              /* reconnect once per boot if left on */
     }
     if (s_shared.statusbar_demo && (fmt == CLOCK_FMT_A || fmt == CLOCK_FMT_B))
@@ -2618,14 +2626,82 @@ static void hb_tr_switch(int on)
         return;
     api->get_status(&st);
     if (on) {
+        if (s_tr_unload) {
+            /* netd is part way through shutting down: it can't be cancelled, so the switch
+             * bounces back; a moment later it will have been freed and loads afresh. */
+            hb_tr_unload_step();
+            if (s_tr_unload) {
+                s_tr_want = 0;
+                s_tr_grace = 0;
+                hb_tr_flip_notify();
+                return;
+            }
+            api = hb_net_get();
+            if (!api)
+                return;
+            api->get_status(&st);
+        }
         if (st.state == HB_NET_OFF) hb_tr_start_link(api);
-    } else if (st.state != HB_NET_OFF) {
-        api->stop();
+    } else {
+        if (st.state != HB_NET_OFF)
+            api->stop();
+        s_tr_unload = 1;                /* free netd's memory once the link is down */
     }
     s_tr_want = on ? 1 : 0;
     s_tr_grace = 3;
     hb_tether_set_want_on(on);
     hb_trace_log("TRSWITCH", (uint32_t)on, st.state);
+}
+
+/* netd is only loaded while it is wanted. Once Tethering is off it is shut down in the
+ * background and its memory freed; switching on (or opening the Tethering screen)
+ * loads it again. netd's unload() does a little each call, so it is stepped from the
+ * Tethering screen's refresh while that is open and from the status bar's clock tick
+ * after that. */
+
+static void hb_tr_unload_step(void)
+{
+    const hb_net_api_t *api = s_net_api;
+    int r = 0;
+    if (!s_tr_unload)
+        return;
+    if (!api || api->size < HB_NET_API_UNLOAD_SIZE || !api->unload) {
+        s_tr_unload = 0;
+        return;
+    }
+    for (int i = 0; i < 2 && r == 0; i++)
+        r = api->unload();
+    if (r == 0)
+        return;
+    s_tr_unload = 0;
+    hb_trace_log("NETDUNL ", (uint32_t)r, 0);
+    if (r == 1) {
+        hb_os_free(s_net_arena);
+        s_net_arena = 0;
+        s_net_api = 0;
+        s_net_load_failed = 0;       /* the next switch-on loads a fresh copy */
+    } else if (r == -1) {
+        s_net_api = 0;               /* stopped half way: leave the image where it is */
+        s_net_load_failed = 1;
+    }
+}
+
+/* Clock tick: step a running unload, and start one when netd sits loaded but idle with
+ * nobody looking at the Tethering screen. */
+static void hb_tr_idle_tick(void)
+{
+    hb_net_status_t st;
+    int seen = s_tr_screen_seen;
+    s_tr_screen_seen = 0;
+    if (!s_net_api || s_tr_unload) {
+        hb_tr_unload_step();
+        return;
+    }
+    if (seen || hb_tether_want_on())
+        return;
+    s_net_api->get_status(&st);
+    if (st.state == HB_NET_OFF)
+        s_tr_unload = 1;
 }
 
 /* If Tethering was left on, bring the link up without anyone opening Settings. netd is
@@ -2781,6 +2857,8 @@ static void hb_tr_timer_stop(void)
 
 static void hb_tr_tick(void)
 {
+    s_tr_screen_seen = 1;
+    hb_tr_unload_step();
     hb_net_status_t st;
     uint32_t sig;
     hb_tr_status(&st);
