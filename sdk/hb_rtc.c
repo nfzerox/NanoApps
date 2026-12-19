@@ -29,7 +29,14 @@ bool hb_rtc_set(uint16_t year, uint8_t month, uint8_t day,
 {
     if (year < 2000 || year >= 2100) return false;
     if (month < 1 || month > 12) return false;
-    if (day   < 1 || day   > 31) return false;
+    
+    static const uint8_t days_in_month[12] = {
+        31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+    };
+    uint8_t max_day = days_in_month[month - 1];
+    if (month == 2 && (year % 4 == 0)) max_day = 29;
+    
+    if (day   < 1 || day > max_day) return false;
     if (hour > 23 || minute > 59 || second > 59) return false;
 
     void *tmgr = ((time_inst_t)TIME_MANAGER_INSTANCE_ADDR)();
