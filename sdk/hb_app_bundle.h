@@ -107,4 +107,8 @@ int hb_app_register_pack(const void *pack, void *(*alloc)(uint32_t size),
                          void *screen_obj, void *screen_node, int register_to_os,
                          const struct hb_app_files *files);
 
+#ifdef HB_HOST_SCREEN_BYTES
+int hb_host_screens_ready(void);
+#endif
+
 #endif /* HB_APP_BUNDLE_H */

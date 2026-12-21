@@ -13,6 +13,18 @@
  */
 void *hb_silver_history_top(void);
 
+/* Snapshot of the visible controller on the UI task. The output is borrowed
+ * for this call. Only BACK identifies an interactive gesture specifically. */
+enum hb_silver_navigation_state {
+    HB_NAV_UNAVAILABLE, HB_NAV_SETTLED, HB_NAV_TRANSITION, HB_NAV_BACK
+};
+enum hb_silver_navigation_state hb_silver_navigation_snapshot(void **top);
+
+/* Read on the serialized Silver UI task, on 39A10023. Returns the top
+ * controller only while the navigator and the interactive back gesture are
+ * idle. An unavailable navigation or gesture owner yields NULL. */
+void *hb_silver_history_settled_top(void);
+
 /* hb_wake_lock(bool) is declared in hb_sdk.h, implemented in hb_lv_surface.c. */
 
 /*
@@ -41,6 +53,25 @@ void *hb_silver_push_screen(void *push_cntlr, const char *screen_name,
  * sequential rather than name-hashes). Returns the created controller.
  */
 void *hb_silver_push_screen_id(void *push_cntlr, long screen_id, long layout_id);
+
+/* Create a controller for a registered resource with its default transition.
+ * Call on the UI task. The resource owner handles a created but unpushed page. */
+void *hb_silver_create_screen_id(long screen_id, long layout_id);
+/* Push may synchronously realize/draw the page. The OS returns no status. */
+void hb_silver_push_controller(void *parent, void *page);
+
+/* Use a slide for this secondary page only. */
+void hb_silver_slide_controller(void *parent, void *page);
+
+/* Secondary-page navigation on the 39A10023 Silver UI task.
+ * A factory result belongs to the caller until submitted. Pop and replace
+ * return 1 upon submission, which can synchronously remove the outgoing page.
+ * A busy or different top returns 0 and leaves the replacement caller-owned. */
+void *hb_silver_create_now_playing(void);
+/* Snap is for cleanup following an already completed transition. */
+enum hb_silver_pop_style { HB_SILVER_POP_SLIDE, HB_SILVER_POP_SNAP };
+int hb_silver_pop_top(void *expected_top, enum hb_silver_pop_style style);
+int hb_silver_replace_top(void *expected_top, void *replacement);
 
 /*
  * Build OUR OWN view and attach it to a LIVE composite so our pixels appear on a
@@ -89,6 +120,8 @@ void *hb_silver_make_gl_view(void *parent_composite, void *msg_handler,
  * invalidate. UI task only.
  */
 void hb_silver_realize_view(void *view, void *parent_composite);
+/* Request a repaint of a live view on the UI task. */
+void hb_silver_invalidate_view(void *view);
 
 /*
  * Returns the content composite view (the canvas) you attach child views to,
