@@ -14,6 +14,7 @@
 
 #include "hb_sdk.h"
 #include "hb_silver_app.h"
+#include "hb_silver_history_state.h"
 
 #define FN_THUMB(addr) ((addr) | 1u)
 
@@ -37,6 +38,23 @@ void *hb_silver_history_top(void)
     void *mgr = ((get_inst_t)FN_THUMB(ADDR_HISTORYMGR_GETINST))();
     if (!mgr) return 0;
     return *(void **)((uint8_t *)mgr + 0x10);
+}
+
+static enum hb_silver_navigation_state history_snapshot(const void *history, void **top)
+{
+    const unsigned char *gesture = *(const unsigned char *volatile *)0x0881592cu;
+    return hb_silver_read_navigation(history, gesture, top);
+}
+
+enum hb_silver_navigation_state hb_silver_navigation_snapshot(void **top)
+{
+    return history_snapshot(((get_inst_t)FN_THUMB(ADDR_HISTORYMGR_GETINST))(), top);
+}
+
+void *hb_silver_history_settled_top(void)
+{
+    void *top;
+    return hb_silver_navigation_snapshot(&top) == HB_NAV_SETTLED ? top : 0;
 }
 
 int hb_silver_fire_handler(void *cntlr, uintptr_t handler_addr, void *msg)
@@ -80,6 +98,72 @@ typedef long  (*silverid_getid_t)(const char *name);
 typedef void *(*factory_inst_t)(void);
 typedef void *(*create_cntlr_t)(void *, long, long, int, void *, void *);
 typedef void  (*push_cntlr_t)(void *, void *);
+
+static void *create_screen_controller(long screen_id, long layout_id, int transition)
+{
+    if (!screen_id) return 0;
+    void *factory = ((factory_inst_t)FN_THUMB(ADDR_CNTLR_FACTORY))();
+    if (!factory) return 0;
+    return ((create_cntlr_t)FN_THUMB(ADDR_CREATE_CNTLR))(factory, screen_id, layout_id,
+                                                        transition, 0, 0);
+}
+
+void *hb_silver_create_screen_id(long screen_id, long layout_id)
+{
+    return create_screen_controller(screen_id, layout_id, 0);
+}
+
+void hb_silver_push_controller(void *parent, void *page)
+{
+    if (parent && page)
+        ((push_cntlr_t)FN_THUMB(ADDR_PUSH_CNTLR))(parent, page);
+}
+
+/* The secondary-page path uses the standard slide transition in both
+ * directions. Now Playing has a class factory rather than a numeric layout. */
+#define ADDR_CREATE_CNTLR_BYNAME 0x083f9e14u
+#define ADDR_SET_TRANSITION      0x083fe110u
+enum { SILVER_SNAP = 0x01, SILVER_SLIDE = 0x10 };
+
+void hb_silver_slide_controller(void *parent, void *page)
+{
+    if (!parent || !page) return;
+    ((void (*)(uint32_t))FN_THUMB(ADDR_SET_TRANSITION))(SILVER_SLIDE);
+    hb_silver_push_controller(parent, page);
+}
+
+void *hb_silver_create_now_playing(void)
+{
+    static const char name[] = "TMediaNowPlayingCntlr";
+    void *factory = ((factory_inst_t)FN_THUMB(ADDR_CNTLR_FACTORY))();
+    if (!factory) return 0;
+    typedef void *(*create_byname_t)(void *, const char *, const char *);
+    return ((create_byname_t)FN_THUMB(ADDR_CREATE_CNTLR_BYNAME))(factory, name, name);
+}
+
+int hb_silver_pop_top(void *expected_top, enum hb_silver_pop_style style)
+{
+    if (!expected_top || hb_silver_history_settled_top() != expected_top) return 0;
+    typedef void (*pop_top_t)(void *, int, int);
+    const uintptr_t *methods = *(const uintptr_t *const *)expected_top;
+    ((pop_top_t)methods[0xc8 / sizeof(uint32_t)])(
+        expected_top, 0, style == HB_SILVER_POP_SNAP ? SILVER_SNAP : SILVER_SLIDE);
+    return 1;
+}
+
+int hb_silver_replace_top(void *expected_top, void *replacement)
+{
+    if (!expected_top || !replacement || replacement == expected_top) return 0;
+    void *history = ((get_inst_t)FN_THUMB(ADDR_HISTORYMGR_GETINST))();
+    void *visible;
+    if (history_snapshot(history, &visible) != HB_NAV_SETTLED ||
+        visible != expected_top) return 0;
+    typedef void (*replace_top_t)(void *, void *, int);
+    const uintptr_t *methods = *(const uintptr_t *const *)history;
+    ((void (*)(uint32_t))FN_THUMB(ADDR_SET_TRANSITION))(SILVER_SLIDE);
+    ((replace_top_t)methods[0x2c / sizeof(uint32_t)])(history, replacement, 0);
+    return 1;
+}
 
 /* Push a screen by its numeric SCRN id (e.g. ids from a precompiled DB we
  * injected ourselves — those are sequential, not name-hashes, so name-to-id lookup
@@ -275,6 +359,11 @@ void *hb_silver_make_gl_view(void *parent_composite, void *msg_handler,
     o[GLVIEW_CFG1_OFF] = 1;
     o[GLVIEW_CFG2_OFF] = 0;
     return view;
+}
+
+void hb_silver_invalidate_view(void *view)
+{
+    ((view_void_t)FN_THUMB(ADDR_VIEW_INVAL))(view);
 }
 
 void hb_silver_realize_view(void *view, void *parent_composite)

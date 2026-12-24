@@ -1,0 +1,15 @@
+#ifndef CF_POPUP_GEOMETRY_H
+#define CF_POPUP_GEOMETRY_H
+
+#define CFP_HEADER_ACTION_LEFT 316.f
+#define CFP_LEFT 76.f
+#define CFP_RIGHT 356.f
+#define CFP_TOP 16.f
+#define CFP_BOTTOM 230.f
+#define CFP_BODY_TOP 60.f
+#define CFP_BODY_BOTTOM 230.f
+#define CFP_ROW_HEIGHT 34.f
+typedef enum { CFP_CLOSED, CFP_OPENING, CFP_LIST, CFP_PENDING, CFP_CLOSING } CFPPhase;
+typedef enum { CFP_OK, CFP_INVALID, CFP_STALE, CFP_BLOCKED, CFP_BUSY } CFPResult;
+
+#endif

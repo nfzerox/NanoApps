@@ -626,11 +626,7 @@ static uint32_t hb_view_kind(const void *self)
  * view's message handler on the ui task (safe, unlike a raw OS init timer callback,
  * which runs off-task and crashed). The handler runs lv_timer_handler + Inval +
  * re-arm. An OS timer object is essentially a timer plus a user-data word. */
-#define A_TIMER_CTOR       0x0841bdd0u   /* OS timer object ctor (timer, then 3 ptrs we pass) */
-#define A_TIMER_SET        0x0841cd7au   /* event server set timer(t, longlong ms)  */
-#define A_TIMER_START      0x0842484cu   /* event server start timer(t)             */
-#define A_TIMER_STOP       0x0841c42cu   /* event server stop timer(t)              */
-#define A_TIMER_DESTROY    0x0841cd68u   /* event server destroy timer(t), unregister */
+#include "hb_silver_timer_addrs.h"
 static uint8_t  s_timer[128] __attribute__((aligned(8)));   /* OS timer object storage */
 static uint32_t s_timer_magic;           /* TIMER_MAGIC while our timer is live    */
 #define TIMER_ADDR         ((void *)s_timer)
@@ -744,6 +740,229 @@ typedef int  (*msg_fn_t)(void *self, void *msg);
  * slot (this view's class may override the message handler). */
 static msg_fn_t s_orig_msg[2];
 
+#ifdef HB_COVERFLOW
+#include "music_watch.h"
+#include "music_history.h"
+
+/* Now Playing may cover a desktop app and go straight to Home without
+ * another exit notification for the app underneath. Keep the view identity
+ * only for matching visibility events. Never dereference a hidden view. */
+static void *s_covered_view;
+static int s_covered_hidden;
+static CFMusicWatch s_music_watch;
+/* Silver can cache children from more than one presentation. Keep
+ * callbacks for retired views separate from both the current Music page
+ * and desktop apps until the OS destroys them. Never evict a live child. */
+typedef struct {
+    void *canvas, *view;
+    CFMusicHistory history;
+    unsigned withdraw_checks;
+} MusicChild;
+static MusicChild s_music_children[8];
+static void *s_music_view;
+static MusicChild *s_withdraw_child, *s_resume_child;
+enum { MUSIC_WITHDRAW_CHECKS = 24, MUSIC_WITHDRAW_FAST = 8 };
+static hb_silver_timer_t s_withdraw_timer;
+static unsigned s_withdraw_held;
+
+static MusicChild *hb_music_child(void *view)
+{
+    if (!view) return NULL;
+    for (unsigned i = 0; i < sizeof s_music_children / sizeof *s_music_children; ++i)
+        if (s_music_children[i].view == view) return &s_music_children[i];
+    return NULL;
+}
+
+static void hb_music_stop_withdraw(MusicChild *child)
+{
+    if (!child || child != s_withdraw_child) return;
+    s_withdraw_child = NULL;
+    s_withdraw_held = 0;
+    s_music_watch.return_preview = NULL;
+    hb_silver_timer_stop(&s_withdraw_timer);
+    hb_silver_timer_close(&s_withdraw_timer);
+}
+
+/* A non-temporary exit can leave an empty controller under the covering
+ * page. Wait for a show or paint of its original child. Never
+ * pop from inside visibility dispatch or pop the covering controller. */
+static void hb_music_schedule_withdraw(MusicChild *child)
+{
+    if (!cf_history_last(&child->history) || child == s_withdraw_child ||
+        child->withdraw_checks >= MUSIC_WITHDRAW_CHECKS) return;
+    hb_music_stop_withdraw(s_withdraw_child);
+    s_withdraw_child = child;
+    if (s_music_watch.receiver && !s_music_watch.suspended)
+        s_music_watch.return_preview = cf_history_last(&child->history);
+    hb_silver_timer_open(&s_withdraw_timer, child->view);
+    hb_silver_timer_arm(&s_withdraw_timer, !child->withdraw_checks ? 16 :
+        (child->withdraw_checks < MUSIC_WITHDRAW_FAST ? 160 : 1000));
+}
+static CFMusicView s_music_binding;
+static void hb_nav_backswipe_set(int enabled);
+static void hb_music_declined(void *navigation, void *page);
+static void *s_music_spare_screen;
+static CFMusicHost s_music = {
+    .spare_screen = &s_music_spare_screen,
+    .trace = hb_trace_log,
+    .discard_unpushed = hb_music_declined,
+    .set_back_swipe = hb_nav_backswipe_set
+};
+
+static void hb_music_declined(void *navigation, void *page)
+{
+    /* A native player may carry media state. Never park it for reuse.
+     * Silver has no public release for an unsubmitted factory result.
+     * Bound this exceptional loss to one object per boot. Never guess a
+     * destructor or retry another factory after ownership was lost. */
+    (void)navigation;
+    (void)page;
+    s_music.discard_unpushed = NULL;
+    hb_trace_log("CFDECL  ", s_music.ticket, 0);
+}
+
+static void hb_music_finish(int resume_foreground)
+{
+    if (!s_music_binding.generation) return;
+    MusicChild *child = hb_music_child(s_music_view);
+    uint32_t ticket = s_music_binding.ticket;
+    int returning = s_music.closing && !s_music.interrupted;
+    if (child) {
+        /* Completing this turn must not forget an older covered page. */
+        if (!returning) cf_history_retire(&child->history, s_music_binding.page);
+        child->withdraw_checks = 0;
+    }
+    s_music_binding = (CFMusicView){0};
+    s_music_view = NULL;
+    if (s_music.visibility == CF_VIEW_VISIBLE) hb_nav_backswipe_set(1);
+    cf_music_removed(&s_music, ticket, returning ? CF_DISMISS_COMPLETED : CF_INTERRUPTED);
+    /* An external Now Playing transition retires this page but keeps
+     * the ordinary Music watcher. An interrupted turn stays consumed. */
+    if (returning || resume_foreground) cf_music_watch_returned(&s_music_watch);
+    else if (child && s_music_watch.receiver) {
+        /* Keep an idle registration for this specific return. Home, USB,
+         * destruction and a different launch all revoke this association. */
+        s_resume_child = child;
+        cf_music_watch_suspend(&s_music_watch);
+    } else cf_music_watch_stop(&s_music_watch);
+}
+
+/* A cached view can stay visible when two consecutive retired pages
+ * share a canvas. Only a successful pop permits a continuation. */
+static void hb_music_followup(void *context, void *settled);
+
+static void hb_music_withdraw_tick(MusicChild *child)
+{
+    void *page = cf_history_last(&child->history);
+    if (!page || s_music.active) {
+        hb_music_stop_withdraw(child);
+        return;
+    }
+    void *visible;
+    enum hb_silver_navigation_state state = hb_silver_navigation_snapshot(&visible);
+    int ours = state == HB_NAV_SETTLED && visible == page &&
+               cf_music_source_for_top(visible) == CF_MUSIC_OTHER;
+    int preview = state == HB_NAV_BACK &&
+                  (visible == page || cf_music_source_for_top(visible) == CF_MUSIC_NOW_PLAYING);
+    if (ours || preview || (state == HB_NAV_TRANSITION && visible == page)) {
+        /* A cached view can be exposed while the finger is still down.
+         * Observe only the mailbox. Never consume a native touch event. */
+        hb_touch_state_t touch;
+        int down = hb_touch_mb_read(&touch) && touch.down;
+        if (down && child != s_withdraw_child) {
+            /* Follow-up from the foreground timer, with no new paint. */
+            hb_music_schedule_withdraw(child);
+            if (child == s_withdraw_child) s_withdraw_held = 1;
+            return;
+        }
+        if (child == s_withdraw_child) {
+            unsigned delay = cf_history_contact_delay(&s_withdraw_held, down);
+            if (delay) {
+                hb_silver_timer_arm(&s_withdraw_timer, delay);
+                return;
+            }
+        }
+    }
+    ++child->withdraw_checks;
+    if (ours && cf_history_take(&child->history, visible)) {
+        /* Pop can synchronously destroy the child or cancel its watch.
+         * Detach its resume right before calling out. A stopped or replaced
+         * watch must never be restarted by a late return. */
+        void *view = child->view;
+        uint32_t ticket = s_music.ticket;
+        int resume = child == s_resume_child && s_music_watch.suspended;
+        if (resume) s_resume_child = NULL;
+        unsigned depth = child->history.count;
+        s_music_watch.followup = NULL;
+        hb_music_stop_withdraw(child);
+        /* The player already slid away. Remove only the settled retired
+         * page without requesting another slide for each wake cycle. */
+        int popped = hb_silver_pop_top(page, HB_SILVER_POP_SNAP);
+        if (s_music.ticket != ticket || (resume && !s_music_watch.suspended)) return;
+        if (popped) {
+            if (resume) cf_music_watch_returned(&s_music_watch);
+            if (depth && child->view == view && child->history.count == depth &&
+                !s_music.active && s_music_watch.receiver && !s_music_watch.suspended) {
+                /* No recursive pop. Recheck the next page on a later UI
+                 * turn, even if the canvas gets no new show or paint. */
+                child->withdraw_checks = 0;
+                s_music_watch.leaving_page = page;
+                s_music_watch.followup_context = child;
+                s_music_watch.followup = hb_music_followup;
+            }
+            return;
+        }
+        if (child->view != view || child->history.count != depth || s_music.active) {
+            if (resume && !s_resume_child)
+                cf_music_watch_stop(&s_music_watch);
+            return;
+        }
+        cf_history_retire(&child->history, page);
+        if (resume) s_resume_child = child;
+        hb_music_schedule_withdraw(child);
+    } else if (child != s_withdraw_child) {
+        return;
+    } else if (child->withdraw_checks >= MUSIC_WITHDRAW_CHECKS) {
+        hb_music_stop_withdraw(child);
+    } else {
+        hb_silver_timer_arm(&s_withdraw_timer,
+            child->withdraw_checks < MUSIC_WITHDRAW_FAST ? 160 : 1000);
+    }
+}
+
+static void hb_music_followup(void *context, void *settled)
+{
+    MusicChild *child = context;
+    if (!child->view || s_music.active || (s_withdraw_child && s_withdraw_child != child) ||
+        cf_history_last(&child->history) != settled) return;
+    hb_music_withdraw_tick(child);
+}
+
+static void hb_music_destroy(MusicChild *child)
+{
+    if (s_music_watch.followup_context == child) s_music_watch.followup = NULL;
+    hb_music_stop_withdraw(child);
+    if (child->view == s_music_view) hb_music_finish(0);
+    if (child == s_resume_child) {
+        s_resume_child = NULL;
+        if (s_music_watch.suspended) cf_music_watch_stop(&s_music_watch);
+    }
+    *child = (MusicChild){0};
+}
+
+static void hb_music_cancel(void)
+{
+    uint32_t ticket = s_music.ticket;
+    s_resume_child = NULL;
+    hb_music_stop_withdraw(s_withdraw_child);
+    cf_music_watch_stop(&s_music_watch);
+    hb_music_finish(0);
+    /* A submitted page may never receive a view. Its catalog is still
+     * owned by this ticket. Removal is idempotent and defers in callbacks. */
+    cf_music_removed(&s_music, ticket, CF_INTERRUPTED);
+}
+#endif
+
 /* Our view's message handler override (UI task). On our heartbeat timer's timer message:
  * advance LVGL (lv_timer_handler) + Inval the view (-> draw callback blits s_fb) +
  * re-arm the one shot timer. Forward everything else to the real message handler. */
@@ -753,6 +972,16 @@ __attribute__((section(".text.hook"), used, noinline))
 static int hb_msg_hook(void *self, void *msg)
 {
     if (msg && *(uint32_t *)((char *)msg + MSG_FTYPE_OFF) == CLTIMERMSG) {
+#ifdef HB_COVERFLOW
+        MusicChild *child = hb_music_child(self);
+        if (child) {
+            const void *timer = *(void **)((char *)msg + 8u);
+            if (timer == &s_withdraw_timer) {
+                if (child == s_withdraw_child) hb_music_withdraw_tick(child);
+            } else if (self == s_music_view) cf_music_view_tick(&s_music, s_music_binding, self, timer);
+            return 1;
+        }
+#endif
         /* A posted tick can outlive stop/destroy while a cached view exits. */
         if (s_timer_magic != TIMER_MAGIC || self != s_surface_view) return 1;
         /* Timer context (possibly off the draw task): do ONLY cheap, safe work —
@@ -811,6 +1040,28 @@ __attribute__((section(".text.hook"), used, noinline))
 static void hb_visibility_hook(void *self, int show)
 {
     hb_trace_log("XSHOW   ", (uint32_t)(uintptr_t)self, (uint32_t)show);
+#ifdef HB_COVERFLOW
+    MusicChild *child = hb_music_child(self);
+    if (child) {
+        CFMusicView binding = s_music_binding;
+        if (!show) {
+            hb_music_stop_withdraw(child);
+            child->withdraw_checks = 0;
+        }
+        if (!show && self == s_music_view) {
+            if (s_music.closing || s_music.interrupted) hb_music_finish(0);
+            else cf_music_view_hide(&s_music, binding);
+        }
+        vis_fn_t next = s_orig_visibility[hb_view_kind(self)];
+        if (next) next(self, show);
+        if (show && child->view == self) {
+            if (self == s_music_view) cf_music_view_show(&s_music, binding);
+            else if (!s_music.active) hb_music_schedule_withdraw(child);
+        }
+        return;
+    }
+    if (self == s_covered_view) s_covered_hidden = !show;
+#endif
     if (!show)
         hb_surface_stop_timer();
     {
@@ -905,6 +1156,11 @@ static void hb_dtor_hook0(void *self)
 {
     hb_trace_log("XDTOR0  ", (uint32_t)(uintptr_t)self, 0);
     dtor_t f = s_orig_dtor0[hb_view_kind(self)];
+#ifdef HB_COVERFLOW
+    MusicChild *child = hb_music_child(self);
+    if (child) hb_music_destroy(child);
+    else
+#endif
     hb_surface_stop_timer();
     if (f) f(self);
 }
@@ -914,6 +1170,11 @@ static void hb_dtor_hook1(void *self)
 {
     hb_trace_log("XDTOR1  ", (uint32_t)(uintptr_t)self, 0);
     dtor_t f = s_orig_dtor1[hb_view_kind(self)];
+#ifdef HB_COVERFLOW
+    MusicChild *child = hb_music_child(self);
+    if (child) hb_music_destroy(child);
+    else
+#endif
     hb_surface_stop_timer();
     if (f) f(self);
 }
@@ -946,6 +1207,10 @@ static void hb_nav_backswipe_set(int enabled)
  * memory is reclaimed. */
 static void hb_surface_teardown(void)
 {
+#ifdef HB_COVERFLOW
+    s_covered_view = NULL;
+    s_covered_hidden = 0;
+#endif
     /* Restore the OS edge-swipe-to-go-back our surface suppressed (once, on quit).
      * Safe here now that the disable is asserted on EVERY launch (templ_hook, incl.
      * the cached-view reuse path): a edge-swipe-back can never START inside a surface app,
@@ -982,6 +1247,25 @@ static void hb_exit_hook(void *self, int dst)
 {
     hb_trace_log("XEXIT   ", (uint32_t)(uintptr_t)self, (uint32_t)dst);
     exit_fn_t f = s_orig_exit[hb_view_kind(self)];
+#ifdef HB_COVERFLOW
+    MusicChild *child = hb_music_child(self);
+    if (child) {
+        hb_music_stop_withdraw(child);
+        if (self == s_music_view) {
+            /* Destination 8 also occurs on ordinary dismissal to the
+             * player. Only an unsolicited transition retires our page.
+             * Never pop the incoming controller or retain the catalog. */
+            int cover = dst == 8 && !s_music.closing && !s_music.interrupted;
+            hb_music_finish(cover);
+        }
+        if (f) f(self, dst);
+        return;
+    }
+    if (dst == 8 && s_cur_app_id && self == s_surface_view) {
+        s_covered_view = self;
+        s_covered_hidden = 0;
+    }
+#endif
     /* dst 8 = the OS covering us with another screen (Now Playing via double-click
      * Home), NOT leaving for Home (observed 0x13). Tearing down there left a live view
      * with no app behind it after swiping back. Keep the app; the visibility hook
@@ -1130,6 +1414,26 @@ static void gl_draw_hook(void *view, void *model, const void *r)
     (void)model; (void)r;
     if (!ctx)
         return;
+#ifdef HB_COVERFLOW
+    MusicChild *child = hb_music_child(view);
+    if (child) {
+        if (view == s_music_view) cf_music_view_frame(&s_music, s_music_binding, ctx);
+        else if (cf_history_last(&child->history)) {
+            /* A swipe can expose a recycled GL buffer before navigation
+             * settles. Do not reuse a dead session's textures or input. */
+            cf_page_clear_idle();
+            if (!s_music.active && hb_silver_history_settled_top() == cf_history_last(&child->history)) {
+                /* A back gesture may last longer than the timer budget.
+                 * A fresh settled paint is new evidence. Renew the deferred
+                 * check without popping inside paint or polling while held. */
+                if (child != s_withdraw_child && child->withdraw_checks >= MUSIC_WITHDRAW_CHECKS)
+                    child->withdraw_checks = 0;
+                hb_music_schedule_withdraw(child);
+            }
+        }
+        return;
+    }
+#endif
     /* animation heartbeat: reuse the LVGL timer (timer-message -> Inval -> the GL view's draw
        -> here). hb_msg_hook only Invals (s_surface_frame is 0 for GL apps). */
     if (!s_timer_started) {
@@ -1204,12 +1508,77 @@ static void *s_inject_lvgl_child;   /* custom-draw color / LVGL surface view */
 static void *s_inject_gl_child;     /* hardware-GL GL view           */
 static void *s_inject_canvas;
 
+#ifdef HB_COVERFLOW
+/* Reuse the resident GL renderer and keep a separate cached child. A
+ * second live canvas cannot take ownership of the previous view's events. */
+static void hb_music_present(void *self)
+{
+    void *top = hb_silver_history_top();
+    if (top != s_music.page && top != s_music.origin) return;
+    void *canvas = hb_silver_template_canvas(self);
+    enum { NO_CANVAS, DESKTOP_CANVAS, CACHE_FULL, CREATE_FAILED, ATTACHED, BIND_FAILED };
+    uint32_t ticket = s_music.ticket;
+    if (s_music_binding.generation) return;
+    if (!canvas || canvas == s_inject_canvas) {
+        hb_trace_log("CFTEMPL ", ticket, canvas ? DESKTOP_CANVAS : NO_CANVAS);
+        return;
+    }
+    MusicChild *child = NULL;
+    for (unsigned i = 0; i < sizeof s_music_children / sizeof *s_music_children; ++i) {
+        MusicChild *candidate = &s_music_children[i];
+        if (candidate->canvas == canvas) { child = candidate; break; }
+        if (!candidate->view && !child) child = candidate;
+    }
+    /* Reuse the cached view only under a new binding. A different
+     * controller below Now Playing keeps its own withdrawal identity. */
+    if (!child || !cf_history_admit(&child->history, s_music.page)) {
+        hb_trace_log("CFTEMPL ", ticket, CACHE_FULL);
+        return;
+    }
+    hb_music_stop_withdraw(s_withdraw_child);
+    s_resume_child = NULL;
+    int fresh = !child->view;
+    if (fresh) {
+        void *v = hb_silver_make_gl_view(canvas, self, 0, 0, FB_W, FB_H);
+        if (!v) {
+            hb_trace_log("CFTEMPL ", ticket, CREATE_FAILED);
+            return;
+        }
+        ((addchild_t)(A_ADDCHILD | 1u))(canvas, v);
+        *child = (MusicChild){.canvas = canvas, .view = v};
+        hb_install_gl_draw(v);
+    }
+    child->withdraw_checks = 0;
+    s_music_view = child->view;
+    s_music_binding = cf_music_view_attach(&s_music, s_music.ticket, s_music.page, s_music_view);
+    if (!s_music_binding.generation) {
+        s_music_view = NULL;
+        hb_trace_log("CFTEMPL ", ticket, BIND_FAILED);
+        return;
+    }
+    hb_trace_log("CFTEMPL ", ticket, ATTACHED);
+    hb_nav_backswipe_set(0);
+    if (fresh) hb_silver_realize_view(s_music_view, canvas);
+    else {
+        void *v = s_music_view;
+        ((show1_t)(A_VIEW_PARENTSHOW | 1u))(v, 1);
+        if (v == s_music_view) ((show1_t)(A_ZORDER_RAISE | 1u))((char *)v + VIEW_ZORDER_OFF, 1);
+        if (v == s_music_view) hb_silver_invalidate_view(v);
+    }
+}
+#endif
+
 __attribute__((section(".text.hook"), used, noinline))
 static void templ_hook(void *self, void *holder, int tt, int b)
 {
     /* When armed (tt==enter key=0), inject our own view into the incoming screen's
      * canvas during the layer pass: the custom-draw surface (LVGL) or a real
      * GL view (GL), per the launching app's kind. */
+#ifdef HB_COVERFLOW
+    if (!s_inject_armed && tt == 0 && s_music.presenting && s_music.active &&
+        s_music.page && !s_music.view_attached && !s_music.interrupted)
+        hb_music_present(self);
+#endif
     if (s_inject_armed && tt == 0) {
         s_inject_armed = 0;
         void *canvas = hb_silver_template_canvas(self);
@@ -1423,6 +1792,9 @@ static void hb_app_launch(void *self, const hb_app_launch_t *L)
         return; /* Never free audio-owned memory; a later tap retries the launch. */
     }
     s_shared.prepare_unload = 0;
+#ifdef HB_COVERFLOW
+    hb_music_cancel();
+#endif
     s_cur_app_kind = L->app_kind;     /* selects the injected view (templ_hook) */
     hb_surface_drain_pending();
     hb_free_app_aux();
@@ -1727,6 +2099,11 @@ static void hb_try_autolaunch(void *self)
 __attribute__((section(".text.hook"), used, noinline))
 static int hb_home_message_hook(void *self, void *msg)
 {
+#ifdef HB_COVERFLOW
+    if (msg && *(uint32_t *)((char *)msg + MSG_FTYPE_OFF) == CLTIMERMSG &&
+        cf_music_watch_fired(&s_music_watch, self, *(void **)((char *)msg + 8u)))
+        return 1;
+#endif
     if (msg && *(uint32_t *)((char *)msg + MSG_FTYPE_OFF) == CLTIMERMSG &&
         *(void **)((char *)msg + 8u) == (void *)s_refresh_timer) {
         if (s_refresh_pending) {
@@ -1738,6 +2115,28 @@ static int hb_home_message_hook(void *self, void *msg)
     }
     return ((msg_fn_t)HB_SILVER_HOME_MESSAGE_ORIG)(self, msg);
 }
+
+#ifdef HB_COVERFLOW
+/* A completed Home icon tap proves that the player did not return to
+ * the covered app. Neither hide, USB refresh nor a back preview proves
+ * this. Honor the app's audio shutdown contract before retiring it. */
+static void hb_finish_covered_app(void)
+{
+    uint32_t id = s_cur_app_id;
+    void *view = s_covered_view;
+    if (!id || !view || !s_covered_hidden || s_refreshing || s_surface_view || s_timer_started)
+        return;
+    s_refreshing = 1;
+    if ((!s_shared.prepare_unload || s_shared.prepare_unload()) &&
+        s_cur_app_id == id && s_covered_view == view && s_covered_hidden &&
+        !s_surface_view && !s_timer_started) {
+        s_shared.prepare_unload = NULL;
+        hb_trace_log("COVHOME ", id, 0);
+        hb_surface_teardown();
+    }
+    s_refreshing = 0;
+}
+#endif
 
 /* RAW-MESSAGE slot (+0x188): taps arrive here. Translate the message EXACTLY
  * once; if it's one of our custom items ("sbitem.hb.<folder>.clicked"), route it
@@ -1755,6 +2154,11 @@ static int rawmsg_hook(void *self, void *msg)
         refresh_home = payload && payload[1] == HB_SILVER_HOME_REFRESH_NOTICE;
     }
     int r = hb_silver_rawmsg(self, msg, "sbitem.hb.", ".clicked", ev, sizeof ev);
+#ifdef HB_COVERFLOW
+    if (!refresh_home && s_covered_hidden &&
+        (r == HB_SILVER_RAWMSG_CLAIMED || cf_music_stock_tap(ev)))
+        hb_finish_covered_app();
+#endif
     if (r == HB_SILVER_RAWMSG_CLAIMED) {
         if (!hb_refresh_apps(0)) return 1;
         /* ev = "sbitem.<sbid>.clicked"; sbid ("hb.<folder>") begins after "sbitem."
@@ -1777,6 +2181,11 @@ static int rawmsg_hook(void *self, void *msg)
     }
     /* Queue after stock notification handling; cached native views may still
      * be completing the USB transition when this inner handler returns. */
+#ifdef HB_COVERFLOW
+    if (refresh_home) hb_music_cancel();
+    else if (!s_refreshing && !s_cur_app_id && ev[0] == 's' && hb_host_screens_ready())
+        cf_music_watch_start(&s_music_watch, &s_music, self, ev);
+#endif
     if (refresh_home) hb_schedule_app_refresh(self);
     return r;
 }
@@ -1928,7 +2337,12 @@ static int action_hook(void *self, const char *name, void *msg)
     } else if (name) {
         const char *p = name, *want = "HandleGotoMainScreen";
         while (*want && *want == *p) { want++; p++; }
-        if (!*want && !*p) hb_schedule_app_refresh(self);
+        if (!*want && !*p) {
+#ifdef HB_COVERFLOW
+            hb_music_cancel();
+#endif
+            hb_schedule_app_refresh(self);
+        }
     }
     if (name) {
         const char *p = name, *want = "NanoAppsInitialize";

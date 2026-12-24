@@ -114,6 +114,10 @@ The installer restarts the iPod when finished. Homebrew apps will appear automat
 
 The menu has everything else too: install a single app, add sample data, and repair the iPod's disk if an install ever hits a read-only error.
 
+### Optional Music integration
+
+[Cover Flow](extensions/coverflow/README.md) adds landscape album browsing and track selection to Music on the 2015 nano. It is experimental and disabled by default. The linked instructions build and test it locally without connecting an iPod.
+
 ## Developing Apps
 
 NanoApps gives you a small C SDK ([`sdk/hb_sdk.h`](sdk/hb_sdk.h)) covering [display](sdk/hb_raw_surface.c), [multitouch](sdk/hb_surface_input.c), [buttons](sdk/hb_button.c), [accelerometer](sdk/hb_accel.c), [battery](sdk/hb_battery.c), [brightness](sdk/hb_brightness.c), [clock](sdk/hb_rtc.c), [filesystem](sdk/hb_fs.c), [audio](sdk/hb_audio.c), and the native UI integration ([home screen icons](sdk/hb_silver_icon.c), [screen surfaces](sdk/hb_lv_surface.c), [screenshots](sdk/hb_screenshot.c), [screen recording](sdk/hb_record.c)). Apps come in three surface kinds: [LVGL widgets](sdk/hb_lv_surface.c) (software-rendered), [OpenGL ES 1.1](sdk/gl.c) (GPU-accelerated 3D), and a [direct-framebuffer mode](sdk/hb_raw_surface.c) for fast immediate-mode drawing.

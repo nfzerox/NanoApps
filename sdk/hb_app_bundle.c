@@ -20,6 +20,18 @@
 #include "hb_silver_icon.h"
 #include "hb_silver_res.h"
 
+/* Optional host-owned template database. Its bytes outlive every app catalog. */
+#ifdef HB_HOST_SCREEN_BYTES
+static void *s_host_screen_db;
+int hb_host_screens_ready(void)
+{
+    return s_host_screen_db && hb_silver_resdb_has_tag(0x48425344u);
+}
+static const uint8_t host_screens[] __attribute__((aligned(4))) = {
+#include HB_HOST_SCREEN_BYTES
+};
+#endif
+
 /* Reused across refreshes; do not append another set of resource-chain nodes. */
 static void *s_label_obj[64], *s_label_node[64];
 
@@ -59,6 +71,20 @@ int hb_app_register_pack(const void *pack_v, void *(*alloc)(uint32_t size),
         return 0;
     offs = (const uint32_t *)(pack + sizeof(hb_app_pack_t));
 
+#ifdef HB_HOST_SCREEN_BYTES
+    if (screen_obj) {
+        const uint32_t tag = 0x48425344u; /* HBSD, shared with surface apps */
+        if (s_host_screen_db != screen_obj)
+            s_host_screen_db = hb_silver_resdb_open(screen_obj, host_screens, sizeof(host_screens));
+        if (s_host_screen_db) {
+            screen_done = 1;
+            if (screen_node && !hb_silver_resdb_has_tag(tag))
+                hb_silver_resdb_publish(s_host_screen_db, tag, screen_node);
+            if (trace) trace("PKSCRN  ", 0, sizeof(host_screens));
+        }
+    }
+#endif
+
     if (register_to_os == 2)
         for (a = 0; a < 64u; a++) hb_silver_resdb_unpublish(s_label_node[a]);
 
@@ -77,7 +103,7 @@ int hb_app_register_pack(const void *pack_v, void *(*alloc)(uint32_t size),
              * independently from icon/home registration. */
             if (hdr->label_tag)
                 publish_label[a] = register_to_os == 2 || !hb_silver_resdb_has_tag(hdr->label_tag);
-            if (hdr->screen_tag)
+            if (!screen_done && hdr->screen_tag)
                 publish_screen[a] = !hb_silver_resdb_has_tag(hdr->screen_tag);
         }
     }
@@ -145,15 +171,15 @@ int hb_app_register_pack(const void *pack_v, void *(*alloc)(uint32_t size),
          * tag cannot prove the old object/blob pointer survived a warm reboot.
          * Only insertion of its chain node is conditional. */
         if (!screen_done && screen_obj) {
-                const hb_app_section_t *scr = hb__find_section(b, hdr, HB_SEC_SCREEN);
-                if (scr) {
-                    void *db = hb_silver_resdb_open(screen_obj, b + scr->off, scr->len);
-                    if (publish_screen[a] && hdr->screen_tag && screen_node)
-                        hb_silver_resdb_publish(db, hdr->screen_tag, screen_node);
-                    screen_done = 1;
-                    if (trace)
-                        trace("PKSCRN  ", hdr->app_id, scr->len);
-                }
+            const hb_app_section_t *scr = hb__find_section(b, hdr, HB_SEC_SCREEN);
+            if (scr) {
+                void *db = hb_silver_resdb_open(screen_obj, b + scr->off, scr->len);
+                if (publish_screen[a] && hdr->screen_tag && screen_node)
+                    hb_silver_resdb_publish(db, hdr->screen_tag, screen_node);
+                screen_done = 1;
+                if (trace)
+                    trace("PKSCRN  ", hdr->app_id, scr->len);
+            }
         }
         if (register_to_os) {
             /* Name the disk-backed icon before publishing the Home item. The

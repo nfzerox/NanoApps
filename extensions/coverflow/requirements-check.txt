@@ -1,0 +1,4 @@
+-r requirements-artwork.txt
+# Keep these in sync with tools/requirements-release.txt.
+pyelftools==0.33
+unicorn==2.1.4
