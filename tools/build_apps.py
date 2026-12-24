@@ -90,8 +90,8 @@ GLYPH = {
     "_default": "shapes",
 }
 
-# disc geometry within the 112x112 tile (top-left origin): 88x89 disc at (12, 6)
-CIRC_X0, CIRC_Y0, CIRC_W, CIRC_H = 12, 6, 88, 89
+# disc geometry within the 112x112 tile (top-left origin): 88x88 disc at (12, 6)
+CIRC_X0, CIRC_Y0, CIRC_W, CIRC_H = 12, 6, 88, 88
 CIRC_X1, CIRC_Y1 = CIRC_X0 + CIRC_W, CIRC_Y0 + CIRC_H
 
 
@@ -145,9 +145,6 @@ LABELS_FALLBACK = {"agl": "AGL"}
 def sbid_for(app_dir):
     return "hb." + app_dir
 
-def _scale(rgb, f):
-    return tuple(max(0, min(255, int(c * f))) for c in rgb)
-
 def _glyph_mask(fa_name, px):
     """Render a FontAwesome glyph as a tight alpha (L) mask at `px`."""
     name = fa_name if fa_name in FA_META else GLYPH["_default"]
@@ -159,97 +156,117 @@ def _glyph_mask(fa_name, px):
     d.text((-bb[0], -bb[1]), cp, font=font, fill=255)
     return big.crop((0, 0, max(1, bb[2] - bb[0]), max(1, bb[3] - bb[1])))
 
+def _over(img, rgb, alpha):
+    """Composite a flat colour through an L mask."""
+    layer = Image.new("RGBA", img.size, rgb + (0,)); layer.putalpha(alpha)
+    return Image.alpha_composite(img, layer)
+
+def _inner_shadow(shape, hole, sigma, opacity):
+    """Inner shadow: what the blurred hole leaves uncovered inside the shape."""
+    a = ImageChops.invert(hole.filter(ImageFilter.GaussianBlur(sigma)))
+    return ImageChops.multiply(shape, a).point(lambda v: int(v * opacity + 0.5))
+
 def make_png(fa_name, rgb, path, art=None):
-    """Glossy circular springboard icon. Rendered 4x supersampled and downsampled
-    so the disc border + glyph edges are cleanly anti-aliased; centred disc; a
-    defined top-gloss highlight with a crisp lower edge."""
+    """Springboard icon bubble, modelled on the stock ones: a flat colour disc on a hard
+    1px shadow, with a glow rising from the bottom, a faint light edge, a bright line
+    inside the top edge and a gloss that fades down to a curved lower edge. Everything
+    is derived from the one colour, so it works on any HBIconColor. Rendered 4x
+    supersampled; all numbers below are in 112x112 tile pixels."""
     SS = 4
     S  = SIZE * SS
-    x0, y0 = int(round(CIRC_X0 * SS)), int(round(CIRC_Y0 * SS))
-    dw, dh = int(round(CIRC_W * SS)), int(round(CIRC_H * SS))
-    x1, y1 = x0 + dw, y0 + dh
-    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    x0, y0, x1, y1 = CIRC_X0, CIRC_Y0, CIRC_X1, CIRC_Y1
+    cx = CIRC_X0 + CIRC_W / 2.0
+    BLACK, WHITE = (0, 0, 0), (255, 255, 255)
 
-    # soft drop shadow under the disc. The shadow ellipse is inset from the disc on
-    # the top + sides (and offset down) by more than the blur spread, so even after
-    # the GaussianBlur expands it the result never pokes past the disc's top/side
-    # rim (no halo) — it only extends below, as a drop shadow should.
-    sm = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(sm).ellipse([x0 + 4 * SS, y0 + 7 * SS, x1 - 4 * SS, y1 + 3 * SS], fill=70)
-    sm = sm.filter(ImageFilter.GaussianBlur(3 * SS))
-    sh = Image.new("RGBA", (S, S), (0, 0, 0, 0)); sh.putalpha(sm)
-    img = Image.alpha_composite(img, sh)
+    def ellipse(l, t, r, b):
+        m = Image.new("L", (S, S), 0)
+        ImageDraw.Draw(m).ellipse([l * SS, t * SS, r * SS - 1, b * SS - 1], fill=255)
+        return m
 
-    mask = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(mask).ellipse([x0, y0, x1, y1], fill=255)
+    def soft(mask, sigma, opacity):
+        return mask.filter(ImageFilter.GaussianBlur(sigma * SS)).point(lambda v: int(v * opacity + 0.5))
 
-    # vertical gradient (lighter top), iOS-6 flavour
-    top, bot = _scale(rgb, 1.18), _scale(rgb, 0.86)
-    grad = Image.new("RGBA", (S, S)); gd = ImageDraw.Draw(grad)
-    for y in range(S):
-        t = min(1.0, max(0.0, (y - y0) / dh))
-        c = tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3))
-        gd.line([(0, y), (S, y)], fill=c + (255,))
-    grad.putalpha(mask)
-    img = Image.alpha_composite(img, grad)
+    def radial(cy, rx, ry, stops):
+        """Elliptical gradient around (cx, cy) as an L mask; stops are (distance, value)."""
+        def at(v):
+            t = v * 2 ** 0.5 / 255    # Pillow's reaches 255 at the corners, not the sides
+            for (p, a), (q, b) in zip(stops, stops[1:]):
+                if t <= q:
+                    return int((a + (b - a) * (t - p) / (q - p)) * 255 + 0.5)
+            return int(stops[-1][1] * 255 + 0.5)
+        rx, ry = int(rx * SS), int(ry * SS)
+        m = Image.new("L", (S, S), at(255))
+        m.paste(Image.radial_gradient("L").point(at).resize((2 * rx, 2 * ry), Image.BICUBIC),
+                (int(cx * SS) - rx, int(cy * SS) - ry))
+        return m
 
-    # top gloss — a SHARP highlight (no blur). Its lower edge is an arc through
-    # (left,46) (middle,52) (right,46) in 112-tile space, so it bulges gently
-    # downward at the centre. The gloss fills the disc above that arc; the only
-    # smoothing is the 4x supersample + downsample, keeping the edge crisp.
-    GLOSS_A = 105
-    axc = CIRC_X0 + CIRC_W / 2.0                       # arc centre x (disc middle)
-    acu = (46 - 52) / (CIRC_X0 - axc) ** 2             # parabola y = acu(x-axc)^2 + 52
-    pts = [(0, 0), (S, 0)]
-    NSEG = 96
-    for k in range(NSEG + 1):
-        x = SIZE * (NSEG - k) / NSEG                   # sweep right -> left
-        y = acu * (x - axc) ** 2 + 52
-        pts.append((x * SS, y * SS))
-    ga = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(ga).polygon(pts, fill=GLOSS_A)
-    ga = ImageChops.multiply(ga, mask)
-    gloss = Image.new("RGBA", (S, S), (255, 255, 255, 0)); gloss.putalpha(ga)
-    img = Image.alpha_composite(img, gloss)
+    # soft drop shadow, the hard one that reads as the disc's lower edge, the colour
+    disc = ellipse(x0, y0, x1, y1)
+    img  = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    img  = _over(img, BLACK, soft(ellipse(cx - 43, 12.5, cx + 43, 98.5), 6, 0.30))
+    img  = _over(img, BLACK, soft(ellipse(x0, y0 + 1, x1, y1 + 1), 0, 0.30))
+    img  = _over(img, rgb, disc)
+
+    # glow: a white to black gradient around the bottom of the disc, in Overlay blend at 60%.
+    # Overlay is linear in the gradient's grey, so mix what black and white would give.
+    glow = Image.composite(Image.new("RGB", (S, S), tuple(min(255, 2 * c) for c in rgb)),
+                           Image.new("RGB", (S, S), tuple(max(0, 2 * c - 255) for c in rgb)),
+                           radial(y1, 76, 88, [(0, 1.0), (0.5, 0.655), (1, 0.0)])).convert("RGBA")
+    glow.putalpha(soft(disc, 0, 0.60))
+    img  = Image.alpha_composite(img, glow)
+
+    # a barely there white veil, and a faint light edge, strongest along the bottom
+    img  = _over(img, WHITE, soft(disc, 0, 0.02))
+    img  = _over(img, WHITE, _inner_shadow(
+        disc, ellipse(x0 + 0.5, y0, x1 - 0.5, y1 - 1), 0.25 * SS, 0.06))
+
+    # white glyph, under the gloss, with a tight soft shadow
+    if art is None:
+        gm = _glyph_mask(fa_name, int(CIRC_W * SS * 0.50))
+        ga = Image.new("L", (S, S), 0)
+        ga.paste(gm, (x0 * SS + (CIRC_W * SS - gm.size[0]) // 2,
+                      y0 * SS + (CIRC_H * SS - gm.size[1]) // 2))
+        img = _over(img, BLACK, soft(ga, 0.5, 0.72))
+        img = _over(img, WHITE, ga)
+
+    # the lens the gloss sits in, inset from the disc except at the bottom: a bright line
+    # inside its top edge and a wider, fainter one, with the rim around it a touch darker
+    l, t, r, b = x0 + 0.75, y0 + 0.75, x1 - 0.75, y1
+    lens = ellipse(l, t, r, b)
+    img  = _over(img, BLACK, soft(ImageChops.subtract(disc, lens), 0, 0.06))
+    img  = _over(img, WHITE, _inner_shadow(lens, ellipse(l, t + 8, r, b + 8), 5 * SS, 0.15))
+    img  = _over(img, WHITE, _inner_shadow(lens, ellipse(l, t + 1.5, r, b + 1.5), 0.75 * SS, 0.36))
+
+    # gloss: a white fade whose lower edge is two curves meeting at the middle, 46px down,
+    # and which casts a faint shadow on the colour below it
+    def curve(a, b, c, d, n=48):
+        for k in range(n + 1):
+            t = k / n; u = 1 - t
+            yield tuple((u*u*u*a[i] + 3*u*u*t*b[i] + 3*u*t*t*c[i] + t*t*t*d[i] + (x0 - 0.25, y0 + 0.5)[i]) * SS
+                        for i in (0, 1))
+    edge = [*curve((88.5, 38), (86.667, 40.667), (78.5, 46), (44, 46)),
+            *curve((44, 46), (9.5, 46), (0, 39), (0, 39))]
+    area = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(area).polygon([(S, 0)] + edge + [(0, edge[-1][1]), (0, 0)], fill=255)
+    img  = _over(img, BLACK, ImageChops.multiply(
+        soft(area, 12, 0.08), ImageChops.subtract(lens, area)))
+    fade = radial(y0, 155, 46.5, [(0, 0.80), (0.14, 0.52), (0.22, 0.44), (0.32, 0.36),
+                                  (0.739, 0.20), (1, 0.05)])
+    img = _over(img, WHITE, ImageChops.multiply(fade, ImageChops.multiply(area, lens)))
 
     # Logo art (apps/<name>/icon_art.png, RGBA): fitted inside the disc in place of a
     # glyph, over the gloss so the logo keeps its own colours.
     if art is not None:
+        dw, dh = CIRC_W * SS, CIRC_H * SS
         aw, ah = art.size
         sc = min(dw * 0.94 / aw, dh * 0.74 / ah)
         a2 = art.resize((max(1, int(aw * sc)), max(1, int(ah * sc))), Image.LANCZOS)
         layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-        layer.paste(a2, (x0 + (dw - a2.size[0]) // 2, y0 + (dh - a2.size[1]) // 2 + SS), a2)
-        layer.putalpha(ImageChops.multiply(layer.getchannel("A"), mask))
+        layer.paste(a2, (x0 * SS + (dw - a2.size[0]) // 2, y0 * SS + (dh - a2.size[1]) // 2 + SS), a2)
+        layer.putalpha(ImageChops.multiply(layer.getchannel("A"), disc))
         img = Image.alpha_composite(img, layer)
 
-    # 1px inner border at 25% black — drawn WITHIN the disc edge (over the color),
-    # so it reads as a darkened rim rather than an outside stroke.
-    bw = SS                                                   # 1px final
-    inner = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(inner).ellipse([x0 + bw, y0 + bw, x1 - bw, y1 - bw], fill=255)
-    ring = ImageChops.subtract(mask, inner)
-    bdr = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    bdr.putalpha(ring.point(lambda v: int(v * 0.25)))         # 25% alpha black
-    img = Image.alpha_composite(img, bdr)
-
-    # white glyph, centred in the disc, with a faint thin outline (no drop shadow):
-    # a ~0.5px dark ring at 20% alpha for just enough edge definition.
-    if art is not None:
-        img.resize((SIZE, SIZE), Image.LANCZOS).save(path)
-        return
-    gm = _glyph_mask(fa_name, int(dw * 0.50))
-    gw, gh = gm.size
-    gx, gy = x0 + (dw - gw) // 2, y0 + (dh - gh) // 2
-    ga2 = Image.new("L", (S, S), 0); ga2.paste(gm, (gx, gy))
-    outline = ga2.filter(ImageFilter.MaxFilter(SS + 1))       # dilate 2 SS px = ~0.5px final
-    oa = outline.point(lambda v: int(v * 0.20))               # 20% alpha
-    ol = Image.new("RGBA", (S, S), (0, 0, 0, 0)); ol.putalpha(oa)
-    img = Image.alpha_composite(img, ol)
-    gl = Image.new("RGBA", (S, S), (255, 255, 255, 0)); gl.putalpha(ga2)
-    img = Image.alpha_composite(img, gl)
-
-    img.resize((SIZE, SIZE), Image.LANCZOS).save(path)
+    img.resize((SIZE, SIZE), Image.BOX).save(path)   # BOX: LANCZOS rings at the rim
 
 def build_screens():
     """Generate the homebrew surface screen DB (tools/hb_silverdb.bin) from the
