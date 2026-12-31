@@ -97,6 +97,8 @@ static uint32_t dock_id_writer(uint32_t address)
      * second check (cmp r0,#2 -> #0xe1), map both A1717 (5) and product 2 to 1. */
     if (dock_seen) p[19] = earpods_unlocked ? 1u : 2u;
     else if (apple && p[19] == 2 && earpods_unlocked) p[19] = 1u;
+    /* Apple's Lightning to 3.5 mm adapter (0x00CC): handle it like the Lightning EarPods (0x00E1). */
+    else if (apple && p[19] == 0xccu && earpods_unlocked) p[19] = 0xe1u;
     ((copy_fn)MEMCPY)((void *)ID_RECORD, (const void *)(address + 2), 26);
     uint32_t result = ((fn1)ID_NOTIFY)(ID_NOTIFY_OBJ);
     if (dock_seen)
