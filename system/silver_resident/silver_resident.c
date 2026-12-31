@@ -56,6 +56,7 @@ static const hb_net_api_t *s_net_api;
 static uint8_t s_net_load_failed;
 static uint8_t s_tr_unload;          /* netd is shutting down; see hb_tr_unload_step() */
 static uint8_t s_tr_screen_seen;     /* the Tethering screen refreshed since the last clock tick */
+static int8_t  s_tr_saved_on = -1;   /* saved switch, read from disk once (hb_tr_saved_on) */
 /* ---- Services netd's TLS asks of the host: the clock and physical entropy ----------- */
 
 static int32_t hb_days_from_civil(int32_t y, int32_t m, int32_t d)
@@ -2650,6 +2651,7 @@ static void hb_tr_switch(int on)
     s_tr_want = on ? 1 : 0;
     s_tr_grace = 3;
     hb_tether_set_want_on(on);
+    s_tr_saved_on = on ? 1 : 0;
     hb_trace_log("TRSWITCH", (uint32_t)on, st.state);
 }
 
@@ -2658,6 +2660,15 @@ static void hb_tr_switch(int on)
  * loads it again. netd's unload() does a little each call, so it is stepped from the
  * Tethering screen's refresh while that is open and from the status bar's clock tick
  * after that. */
+
+/* The saved Tethering switch, read from disk once and then kept in step with
+ * hb_tr_switch, so the clock-tick paths never touch the file system. */
+static int hb_tr_saved_on(void)
+{
+    if (s_tr_saved_on < 0)
+        s_tr_saved_on = hb_tether_want_on() ? 1 : 0;
+    return s_tr_saved_on;
+}
 
 static void hb_tr_unload_step(void)
 {
@@ -2697,7 +2708,8 @@ static void hb_tr_idle_tick(void)
         hb_tr_unload_step();
         return;
     }
-    if (seen || hb_tether_want_on())
+    /* Never under a running app: it may still hold sockets or the API pointer. */
+    if (seen || s_cur_app_id || hb_tr_saved_on())
         return;
     s_net_api->get_status(&st);
     if (st.state == HB_NET_OFF)
@@ -2721,7 +2733,7 @@ static void hb_tr_autostart(void)
     /* Look at the saved switch first: when Tethering was left off (the usual case)
      * this is the only work the clock hook ever does for it, and the uptime timer
      * is not touched at all. */
-    if (!hb_tether_want_on()) {
+    if (!hb_tr_saved_on()) {
         s_tr_auto_done = 1;
         return;
     }
