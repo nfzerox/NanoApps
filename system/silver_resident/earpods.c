@@ -95,6 +95,7 @@ static const uint8_t MB_SLEEP_STOCK[10]  = { 0x05,0x48,0x10,0xb5,0x00,0x24,0x90,
 static const uint8_t MB_DISP_STOCK[10]   = { 0x10,0xb5,0x00,0x24,0x02,0x28,0x01,0xd3,0x01,0x20 };
 static const uint8_t MB_ACK_STOCK[12]    = { 0x1c,0xb5,0x00,0x20,0x00,0x90,0x01,0x90,0x8d,0xf8,0x01,0x00 };
 static const uint8_t MB_GOTACK_STOCK[10] = { 0x38,0xb5,0x05,0x46,0x69,0x46,0x4f,0xf4,0xa4,0x60 };
+static const uint8_t ROUTE_STOCK[10]   = { 0x70,0xb5,0x04,0x46,0x34,0x20,0x0d,0x46,0x16,0x46 };
 static const uint8_t VOL_SET_STOCK[10]   = { 0x2d,0xe9,0xf0,0x47,0x04,0x46,0x00,0x20,0x02,0x29 };
 
 static uint8_t s_ts_write_tramp[32]  __attribute__((aligned(8)));
@@ -104,6 +105,7 @@ static uint8_t s_mb_disp_tramp[32]   __attribute__((aligned(8)));
 static uint8_t s_mb_ack_tramp[32]    __attribute__((aligned(8)));
 static uint8_t s_mb_gotack_tramp[32] __attribute__((aligned(8)));
 static uint8_t s_vol_set_tramp[32]   __attribute__((aligned(8)));
+static uint8_t s_route_tramp[32]     __attribute__((aligned(8)));
 
 typedef uint32_t (*volmax_fn)(void *mgr);
 typedef void (*sleep_fn)(uint32_t, uint32_t);
@@ -563,6 +565,17 @@ static int mb_disp_state_hook(uint32_t state)
     return 0;
 }
 
+/* audio_player_set_route: while the accessory is in use, "iPod" (route 0, the jack) means the
+ * accessory. That covers picking iPod in the output list with Bluetooth connected, and Bluetooth
+ * turning off. Our own switch back to the jack clears s_mb_routed first, so it passes through. */
+static void route_hook(void *player, uint32_t route, uint32_t arg)
+{
+    if (route == 0u && s_on && s_mb_routed && ((int (*)(void))TS_CONDET)() && acc_is_earpods() &&
+        *(volatile uint8_t *)(ACC_FLAGS + 0xb1u) == 1u)
+        route = 1u;
+    ((void (*)(void *, uint32_t, uint32_t))TRAMP_OF(s_route_tramp))(player, route, arg);
+}
+
 /* TriStar writes: a real unplug (detach handler or a rejection) switches back to the jack;
  * the MikeyBus TX sequence is reset so the next plug-in's GetDeviceInfo is answered. */
 static int ts_write_hook(uint32_t reg, uint32_t val)
@@ -664,6 +677,7 @@ int hb_earpods_fix(void)
     uint32_t flags = irq_disable();
     if (acc_unlock()) {
         s_on = 1;
+        patch(AUDIO_SET_ROUTE & ~1u, (void *)&route_hook, s_route_tramp, ROUTE_STOCK, 10);
         patch(VOL_SET, (void *)&vol_set_hook, s_vol_set_tramp, VOL_SET_STOCK, 10);
         patch(TS_WRITE, (void *)&ts_write_hook, s_ts_write_tramp, TS_WRITE_STOCK, 10);
         patch(MB_ACK, (void *)&mb_ack_hook, s_mb_ack_tramp, MB_ACK_STOCK, 12);
