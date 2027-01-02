@@ -69,6 +69,12 @@ _Static_assert(sizeof(hb_pollfd_t) == sizeof(struct pollfd), "pollfd");
 #define NETD_TX_STALL_MS          8000u
 #define NETD_BACKOFF_MIN_MS       2000u
 #define NETD_BACKOFF_MAX_MS       60000u
+/* A phone that has not answered for a while is most likely not in range (or its
+ * hotspot is off). After this many failed attempts in a row, retry only every few
+ * minutes instead of every minute: each attempt wakes the Bluetooth stack and holds
+ * the manager thread for up to the connect timeout. */
+#define NETD_FAIL_STREAK_SLOW     6u
+#define NETD_BACKOFF_SLOW_MS      300000u
 #define NETD_TICK_MS              200u
 #define NETD_TXQ                  16u
 #define NETD_FRAME_MAX            1600u
@@ -109,6 +115,7 @@ static uint32_t   s_state_since;
 static uint32_t   s_retry_at;
 static uint32_t   s_backoff;
 static uint32_t   s_attempts;
+static uint32_t   s_fail_streak;     /* failed attempts since the link was last up */
 static uint32_t   s_last_error;
 static uint32_t   s_last_status;
 static uint32_t   s_up_since;
@@ -385,6 +392,18 @@ static void tcpip_link_up(void *arg)
     dhcp_start(&s_netif);
 }
 
+/* Runs on the lwIP thread when unloading; never returns. */
+extern void netd_sys_tcpip_exit(void);
+extern int  netd_sys_tcpip_done(void);
+extern int  netd_sys_shutdown(void);
+
+static void tcpip_quit_cb(void *arg)
+{
+    (void)arg;
+    UNLOCK_TCPIP_CORE();     /* the lwIP thread holds the core lock while it runs callbacks */
+    netd_sys_tcpip_exit();
+}
+
 static void tcpip_link_down(void *arg)
 {
     (void)arg;
@@ -456,7 +475,11 @@ static void link_fail(uint32_t reason, uint32_t status)
     if (s_backoff < NETD_BACKOFF_MIN_MS)
         s_backoff = NETD_BACKOFF_MIN_MS;
     s_retry_at = fw_now_ms() + s_backoff;
-    s_backoff = s_backoff * 2 > NETD_BACKOFF_MAX_MS ? NETD_BACKOFF_MAX_MS : s_backoff * 2;
+    s_fail_streak++;
+    if (s_fail_streak >= NETD_FAIL_STREAK_SLOW)
+        s_backoff = NETD_BACKOFF_SLOW_MS;
+    else
+        s_backoff = s_backoff * 2 > NETD_BACKOFF_MAX_MS ? NETD_BACKOFF_MAX_MS : s_backoff * 2;
     set_state_locked(s_enabled ? HB_NET_RETRY : HB_NET_OFF);
     fw_mutex_unlock(&s_lock);
 
@@ -591,6 +614,7 @@ static void manager_step(void)
         fw_mutex_lock(&s_lock);
         set_state_locked(HB_NET_OFF);
         s_backoff = 0;
+        s_fail_streak = 0;
         fw_mutex_unlock(&s_lock);
         return;
     }
@@ -670,6 +694,7 @@ static void manager_step(void)
             fw_mutex_lock(&s_lock);
             s_up_since = now;
             s_backoff = 0;
+            s_fail_streak = 0;
             s_last_error = HB_NET_FAIL_NONE;
             set_state_locked(HB_NET_UP);
             fw_mutex_unlock(&s_lock);
@@ -692,15 +717,20 @@ static void manager_step(void)
     }
 }
 
+static volatile int s_quit;        /* unloading: the manager thread leaves its loop */
+static volatile int s_mgr_done;
+
 static void *manager_thread(void *arg)
 {
     (void)arg;
     NETD_LOG("MGRSTART", 0, 0);
     for (;;) {
         fw_mutex_lock(&s_lock);
-        if (!s_fatal && s_tx_count == 0)
+        if (!s_fatal && s_tx_count == 0 && !s_quit)
             fw_cond_wait_ms(&s_cond, &s_lock, NETD_TICK_MS);
         fw_mutex_unlock(&s_lock);
+        if (s_quit)
+            break;
         if (s_fatal) {
             fw_sleep_ms(1000);
             continue;
@@ -714,6 +744,11 @@ static void *manager_thread(void *arg)
             fw_cond_wait_ms(&s_cond, &s_lock, 20);
         fw_mutex_unlock(&s_lock);
     }
+    /* Detach first so the OS reaps this thread, then say we are done: from here on only
+     * the return into the OS is left to run from this image. */
+    NETD_LOG("MGREXIT", 0, 0);
+    fw_thread_detach(&s_thread);
+    s_mgr_done = 1;
     return NULL;
 }
 
@@ -735,6 +770,7 @@ static int api_start(const uint8_t phone[6])
         mcopy(s_phone, phone, 6);
         s_enabled = 1;
         s_attempts = 0;
+        s_fail_streak = 0;
         s_backoff = 0;
         s_retry_at = fw_now_ms();
         if (s_state == HB_NET_OFF)
@@ -975,6 +1011,107 @@ static void api_close_all(void)
         lwip_close(s);
 }
 
+/* ---- Unloading --------------------------------------------------------------
+ * Called repeatedly by the resident from its UI tick after Tethering is switched off.
+ * Each call does a little and returns at once. In order: stop the link and let the
+ * Bluetooth stack finish with our callbacks, close the sockets, stop the manager
+ * thread, stop the lwIP thread, then destroy every OS object we created. When it
+ * reports 1 no netd thread runs in the image any more and the image can be freed. */
+
+#define NETD_UNL_STAGE_MS   5000u
+#define NETD_UNL_QUIET_MS   500u     /* for the stack to finish with the closed channel */
+#define NETD_UNL_SETTLE_MS  300u     /* for exiting threads to leave the image */
+
+static uint32_t s_unl_stage;
+static uint32_t s_unl_t0;
+static uint32_t s_unl_quiet_at;
+
+static int api_unload(void)
+{
+    uint32_t now = fw_now_ms();
+    switch (s_unl_stage) {
+    case 0:
+        api_stop();
+        s_unl_t0 = now;
+        s_unl_quiet_at = 0;
+        s_unl_stage = 1;
+        return 0;
+
+    case 1: {
+        fw_mutex_lock(&s_lock);
+        int quiet = s_state == HB_NET_OFF && s_cid == 0 && !s_tx_inflight && !s_l2cap_open;
+        fw_mutex_unlock(&s_lock);
+        if (!quiet) {
+            s_unl_quiet_at = 0;
+            if (now - s_unl_t0 > NETD_UNL_STAGE_MS) {
+                NETD_LOG("UNLTMO", 1, 0);
+                s_unl_stage = 0;
+                return -2;
+            }
+            return 0;
+        }
+        if (!s_unl_quiet_at)
+            s_unl_quiet_at = now ? now : 1;
+        if (now - s_unl_quiet_at < NETD_UNL_QUIET_MS)
+            return 0;
+        api_close_all();
+        s_quit = 1;
+        fw_mutex_lock(&s_lock);
+        fw_cond_signal(&s_cond);
+        fw_mutex_unlock(&s_lock);
+        s_unl_t0 = now;
+        s_unl_stage = 2;
+        return 0;
+    }
+
+    case 2:
+        if (s_mgr_done || !s_thread_started) {
+            if (s_lwip_started)
+                tcpip_callback(tcpip_quit_cb, NULL);
+            s_unl_t0 = now;
+            s_unl_stage = 3;
+            return 0;
+        }
+        if (now - s_unl_t0 > NETD_UNL_STAGE_MS) {
+            NETD_LOG("UNLTMO", 2, 0);
+            s_quit = 0;                 /* the manager thread is still running: carry on */
+            s_unl_stage = 0;
+            return -2;
+        }
+        return 0;
+
+    case 3:
+        if (netd_sys_tcpip_done()) {
+            s_unl_t0 = now;
+            s_unl_stage = 4;
+            return 0;
+        }
+        if (now - s_unl_t0 > NETD_UNL_STAGE_MS) {
+            NETD_LOG("UNLTMO", 3, 0);
+            s_unl_stage = 9;            /* the manager thread is gone: not usable again */
+            return -1;
+        }
+        return 0;
+
+    case 4:
+        if (now - s_unl_t0 < NETD_UNL_SETTLE_MS)
+            return 0;
+        if (s_lwip_started)
+            fw_cond_destroy(&s_init_cond);
+        netd_sys_shutdown();
+        fw_cond_destroy(&s_cond);
+        fw_mutex_destroy(&s_lock);
+        fw_mutex_destroy(&s_log_lock);
+        fw_clock_shutdown();
+        s_unl_stage = 5;
+        return 1;
+
+    case 5:
+        return 1;
+    }
+    return -1;
+}
+
 static const hb_net_api_t s_api = {
     .magic = HB_NET_API_MAGIC,
     .version = HB_NET_API_VERSION,
@@ -1007,6 +1144,7 @@ static const hb_net_api_t s_api = {
     .tls_recv = netd_tls_recv,
     .tls_close = netd_tls_close,
     .tls_info = netd_tls_info,
+    .unload = api_unload,
 };
 
 /* ---- Entry ------------------------------------------------------------------- */

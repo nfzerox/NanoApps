@@ -191,6 +191,21 @@ uint32_t fw_thread_self(void)
     return ((uint32_t (*)(void))FN(THREAD_SELF))();
 }
 
+void fw_thread_detach(fw_thread_t *t)
+{
+    ((int (*)(fw_thread_t *))FN(THREAD_DETACH))(t);
+}
+
+int fw_mutex_destroy(fw_mutex_t *m)
+{
+    return ((int (*)(fw_mutex_t *))FN(MUTEX_DESTROY))(m);
+}
+
+int fw_cond_destroy(fw_cond_t *c)
+{
+    return ((int (*)(fw_cond_t *))FN(COND_DESTROY))(c);
+}
+
 int fw_mutex_init(fw_mutex_t *m)
 {
     for (unsigned i = 0; i < sizeof m->w / sizeof m->w[0]; i++)
@@ -235,6 +250,14 @@ static int        s_clock_ready;
 static uint32_t   s_clock_last_us;
 static uint32_t   s_clock_rem_us;
 static uint32_t   s_clock_ms;
+
+void fw_clock_shutdown(void)
+{
+    if (s_clock_ready) {
+        fw_mutex_destroy(&s_clock_lock);
+        s_clock_ready = 0;
+    }
+}
 
 uint32_t fw_now_ms(void)
 {

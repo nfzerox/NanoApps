@@ -86,6 +86,17 @@ void fw_thread_set_name(fw_thread_t *t, const char *name);
 void fw_thread_exit(void);
 uint32_t fw_thread_self(void);
 
+/* A thread that detaches itself is reaped by the OS when it exits; call this from the
+ * thread, last thing before leaving. */
+void fw_thread_detach(fw_thread_t *t);
+
+/* Recursive mutex and condition variable. Destroy frees the OS handles behind them
+ * (the objects are otherwise leaked); it fails while the object is locked or waited on. */
+int  fw_mutex_destroy(fw_mutex_t *m);
+int  fw_cond_destroy(fw_cond_t *c);
+/* Drop netd's clock lock; only for unloading, after every netd thread has stopped. */
+void fw_clock_shutdown(void);
+
 /* Recursive mutex and condition variable. */
 int  fw_mutex_init(fw_mutex_t *m);
 void fw_mutex_lock(fw_mutex_t *m);

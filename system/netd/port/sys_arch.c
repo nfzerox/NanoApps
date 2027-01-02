@@ -71,10 +71,76 @@ static u32_t remaining_ms(u32_t start, u32_t timeout)
     return elapsed >= timeout ? 0 : timeout - elapsed;
 }
 
+/* ---- Registry of OS objects --------------------------------------------------
+ * lwIP never tears its semaphores, mutexes and mailboxes down: it frees the memory
+ * around them and later creates new ones in the same place. Each one owns OS handles,
+ * so every object is remembered here. Creating one over a slot we already know
+ * destroys the old one first, and unloading destroys whatever is left. */
+
+enum { REG_SEM = 1, REG_MUTEX = 2, REG_MBOX = 3 };
+#define NETD_REG_MAX 192u
+
+static struct { void *p; uint8_t kind; } s_reg[NETD_REG_MAX];
+static unsigned s_reg_n;
+static int      s_reg_full;
+
+static void reg_destroy(void *p, uint8_t kind)
+{
+    switch (kind) {
+    case REG_SEM:
+        fw_cond_destroy(&((sys_sem_t *)p)->cond);
+        fw_mutex_destroy(&((sys_sem_t *)p)->lock);
+        break;
+    case REG_MUTEX:
+        fw_mutex_destroy(&((sys_mutex_t *)p)->lock);
+        break;
+    case REG_MBOX:
+        fw_cond_destroy(&((sys_mbox_t *)p)->not_empty);
+        fw_cond_destroy(&((sys_mbox_t *)p)->not_full);
+        fw_mutex_destroy(&((sys_mbox_t *)p)->lock);
+        break;
+    }
+}
+
+/* Call before the object is (re)initialised. */
+static void reg_add(void *p, uint8_t kind)
+{
+    sys_prot_t pr = sys_arch_protect();
+    for (unsigned i = 0; i < s_reg_n; i++) {
+        if (s_reg[i].p == p) {
+            reg_destroy(p, s_reg[i].kind);
+            s_reg[i].kind = kind;
+            sys_arch_unprotect(pr);
+            return;
+        }
+    }
+    if (s_reg_n < NETD_REG_MAX) {
+        s_reg[s_reg_n].p = p;
+        s_reg[s_reg_n].kind = kind;
+        s_reg_n++;
+    } else {
+        s_reg_full = 1;
+    }
+    sys_arch_unprotect(pr);
+}
+
+/* Destroy everything that is left, then the protection mutex itself. Only once every
+ * netd thread has stopped. Returns 0 when something could not be accounted for. */
+int netd_sys_shutdown(void)
+{
+    int ok = !s_reg_full;
+    for (unsigned i = 0; i < s_reg_n; i++)
+        reg_destroy(s_reg[i].p, s_reg[i].kind);
+    s_reg_n = 0;
+    fw_mutex_destroy(&s_protect);
+    return ok;
+}
+
 /* ---- Semaphores ------------------------------------------------------------- */
 
 err_t sys_sem_new(sys_sem_t *sem, u8_t count)
 {
+    reg_add(sem, REG_SEM);
     if (!fw_mutex_init(&sem->lock) || !fw_cond_init(&sem->cond))
         return ERR_MEM;
     sem->count = count;
@@ -119,6 +185,7 @@ u32_t sys_arch_sem_wait(sys_sem_t *sem, u32_t timeout)
 
 err_t sys_mutex_new(sys_mutex_t *mutex)
 {
+    reg_add(mutex, REG_MUTEX);
     if (!fw_mutex_init(&mutex->lock))
         return ERR_MEM;
     mutex->valid = NETD_SYS_VALID;
@@ -146,6 +213,7 @@ err_t sys_mbox_new(sys_mbox_t *mbox, int size)
 {
     if (size <= 0 || size > NETD_MBOX_MAX)
         size = NETD_MBOX_MAX;
+    reg_add(mbox, REG_MBOX);
     if (!fw_mutex_init(&mbox->lock) || !fw_cond_init(&mbox->not_empty) ||
         !fw_cond_init(&mbox->not_full))
         return ERR_MEM;
@@ -250,10 +318,29 @@ typedef struct {
     lwip_thread_fn  fn;
     void           *arg;
     const char     *name;
+    volatile int    done;
 } netd_thread_rec_t;
 
 static netd_thread_rec_t s_threads[NETD_MAX_THREADS];
 static unsigned          s_thread_count;
+static netd_thread_rec_t *s_tcpip_rec;   /* the first (only) lwIP thread */
+
+/* The lwIP thread never returns on its own. Unloading posts a callback to it that
+ * calls this, which detaches the thread (so the OS reaps it) and ends it. The thread
+ * leaves our code at the final call, so the image can be freed afterwards. */
+void netd_sys_tcpip_exit(void)
+{
+    netd_thread_rec_t *rec = s_tcpip_rec;
+    NETD_LOG("TCPEXIT", 0, 0);
+    fw_thread_detach(&rec->handle);
+    rec->done = 1;
+    fw_thread_exit();
+}
+
+int netd_sys_tcpip_done(void)
+{
+    return s_tcpip_rec == NULL || s_tcpip_rec->done;
+}
 
 static void *thread_trampoline(void *p)
 {
@@ -275,6 +362,8 @@ sys_thread_t sys_thread_new(const char *name, lwip_thread_fn thread, void *arg,
         return NULL;
     }
     netd_thread_rec_t *rec = &s_threads[s_thread_count++];
+    if (!s_tcpip_rec)
+        s_tcpip_rec = rec;
     sys_arch_unprotect(p);
     rec->fn = thread;
     rec->arg = arg;

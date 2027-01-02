@@ -268,10 +268,18 @@ typedef struct hb_net_api {
      * -HB_EAGAIN = in progress, call again with the same name, -HB_ENOENT = no such
      * host / no answer. Results are cached by the stack. */
     int  (*resolve_nb)(const char *host, uint32_t *out_ip);
+
+    /* For the resident only; apps must not call it. Shuts netd down so the resident can
+     * free its memory: call repeatedly (from the UI tick) until it stops returning 0.
+     * 1 = done, free the image now. -2 = could not stop in time, netd is still usable.
+     * -1 = stopped half way, netd is unusable; leave the image alone. Needs the API
+     * to be at least HB_NET_API_UNLOAD_SIZE bytes; older netd builds end before it. */
+    int  (*unload)(void);
 } hb_net_api_t;
 
 /* Size of the version-1 API (everything before the TLS calls): the least a provider must have. */
 #define HB_NET_API_V1_SIZE offsetof(hb_net_api_t, tls_open)
+#define HB_NET_API_UNLOAD_SIZE (offsetof(hb_net_api_t, unload) + sizeof(void (*)(void)))
 
 /* The TLS calls exist when the API is big enough; older netd builds end before them. */
 #define HB_NET_HAS_TLS(api) ((api) && (api)->version >= 2u && \
